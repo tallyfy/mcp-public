@@ -19,6 +19,7 @@ from starlette.responses import HTMLResponse, RedirectResponse
 
 from constants import MCP_ALLOWED_HOSTS
 from routes.health import _environment_label
+from routes.page_look import LOGO_SVG, font_links, page_style
 
 
 def register_landing_routes(mcp):
@@ -292,128 +293,62 @@ _LANDING_HTML = """<!DOCTYPE html>
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}">
     <link rel="icon" href="https://tallyfy.com/favicon.ico">
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        :root {
-            --tallyfy-orange: #EE9A22;
-            --tallyfy-blue: #2E5C9B;
-            --tallyfy-green: #3FB65B;
-            --ink: #1a1a1a;
-            --muted: #5a5a5a;
-            --border: #e5e5e5;
-            --bg: #fff;
-            --code-bg: #f6f8fa;
-        }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
-            line-height: 1.6;
-            color: var(--ink);
-            background: var(--bg);
-        }
-        .container { max-width: 880px; margin: 0 auto; padding: 56px 24px 80px; }
-        header { display: flex; align-items: center; gap: 16px; margin-bottom: 48px; }
-        header img { width: 40px; height: 40px; }
-        header .brand { font-weight: 600; font-size: 18px; color: var(--ink); }
-        header .brand span { color: var(--muted); font-weight: 400; }
-        h1 { font-size: 36px; line-height: 1.2; margin-bottom: 16px; letter-spacing: -0.02em; }
-        .lead { font-size: 18px; color: var(--muted); margin-bottom: 36px; max-width: 640px; }
-        h2 { font-size: 22px; margin-top: 44px; margin-bottom: 16px; letter-spacing: -0.01em; }
-        h3 { font-size: 16px; margin-top: 24px; margin-bottom: 8px; font-weight: 600; }
-        p { margin-bottom: 12px; color: var(--ink); }
+    """ + font_links() + """
+    <style>""" + page_style() + """
+        .container { max-width: calc(var(--measure) + 2 * var(--side)); margin: 0 auto; padding: 48px var(--side) 96px; }
+        /* the text keeps one column: a paragraph takes its heading's left edge and width */
+        h1, h2, .lead, p, ul { max-width: var(--measure-text); }
+        /* smaller text keeps the same left edge and the same count of characters a line */
+        .gcp-banner, .carousel-hint { max-width: var(--measure-small); }
+        h1 { margin-bottom: 24px; }
+        .lead { font-size: var(--lead-size); line-height: 1.55; margin-bottom: 64px; }
+        h2 { margin-top: 64px; margin-bottom: 20px; }
+        p { margin-bottom: 16px; }
+        ul { padding-left: 1.25em; margin-bottom: 16px; }
+        li { margin-bottom: 8px; }
+        li::marker { color: var(--ink-soft); }
+        .gcp-banner { margin-bottom: 32px; }
+        pre { margin-bottom: 0; }
         .endpoint {
             display: block;
-            background: var(--code-bg);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 14px 16px;
-            font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;
-            font-size: 14px;
-            color: var(--tallyfy-blue);
+            font-size: var(--endpoint-size);
+            line-height: 1.5;
+            color: var(--cream);
+            background: var(--night);
+            border-radius: var(--radius-box);
+            padding: 24px;
             word-break: break-all;
-            margin-bottom: 28px;
         }
-        .badges {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin: 8px 0 32px;
+        .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+        /* the prompts: one sheet with a hairline edge, grouped by space inside it */
+        .prompts {
+            list-style: none;
+            padding: 12px 0;
+            margin-bottom: 24px;
+            background: var(--sheet);
+            border: var(--line) solid var(--hair);
+            border-radius: var(--radius-box);
         }
-        .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: var(--code-bg);
-            border: 1px solid var(--border);
-            border-radius: 999px;
-            padding: 4px 12px;
-            font-size: 13px;
-            color: var(--muted);
-            text-decoration: none;
-        }
-        .badge:hover { border-color: var(--tallyfy-blue); color: var(--tallyfy-blue); }
-        .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tallyfy-green); }
-        .prompts { list-style: none; margin: 4px 0 8px; display: grid; gap: 8px; max-width: 640px; }
-        .prompts li { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 15px; color: var(--ink); }
+        .prompts li { margin: 0; padding: 12px 24px; line-height: 1.5; text-wrap: pretty; }
+        /* two cards a row, so each card's words run more than 45 characters a line; one on a phone */
         .clients {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-            gap: 12px;
-            margin: 16px 0 24px;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 16px;
         }
         .client {
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 14px 16px;
+            background: var(--sheet);
+            border: var(--line) solid var(--hair);
+            border-radius: var(--radius-box);
+            padding: 24px;
         }
-        .client h4 { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
-        .client p { font-size: 13px; color: var(--muted); margin: 0; }
-        a { color: var(--tallyfy-blue); text-decoration: none; }
-        a:hover { text-decoration: underline; }
-        .footer-links {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px 16px;
-            margin-top: 28px;
-            padding-top: 24px;
-            border-top: 1px solid var(--border);
-            font-size: 14px;
-        }
-        .footer-links a { color: var(--muted); }
-        .footer-links a:hover { color: var(--tallyfy-blue); }
-        code {
-            background: var(--code-bg);
-            padding: 1px 6px;
-            border-radius: 4px;
-            font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;
-            font-size: 0.9em;
-        }
-        pre {
-            background: var(--code-bg);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 14px 16px;
-            font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;
-            font-size: 13px;
-            overflow-x: auto;
-            margin-bottom: 16px;
-            line-height: 1.5;
-        }
-        .gcp-banner {
-            background: #eef5ff;
-            border: 1px solid #b8d4f5;
-            border-left: 4px solid var(--tallyfy-blue);
-            border-radius: 8px;
-            padding: 12px 16px;
-            margin-bottom: 24px;
-            font-size: 14px;
-            color: var(--ink);
-        }
-        .gcp-banner code { background: rgba(46, 92, 155, 0.08); }
-        .gcp-banner a { font-weight: 600; }
+        .client h4 { font-size: var(--text-size); margin-bottom: 8px; }
+        .client p { font-size: var(--small-size); line-height: 1.55; color: var(--ink-soft); margin: 0; }
+        .client a { white-space: nowrap; }
         .carousel {
             position: relative;
-            margin: 16px -24px 32px;
-            padding: 0 24px;
+            margin: 16px calc(-1 * var(--side)) 0;
+            padding: 0 var(--side);
         }
         .carousel-track {
             display: flex;
@@ -422,84 +357,92 @@ _LANDING_HTML = """<!DOCTYPE html>
             scroll-snap-type: x mandatory;
             scroll-behavior: smooth;
             scrollbar-width: thin;
-            scrollbar-color: var(--tallyfy-blue) transparent;
+            scrollbar-color: var(--edge) transparent;
             padding-bottom: 12px;
+            /* each slide is as tall as its own picture and caption, with no empty sheet under it */
+            align-items: flex-start;
         }
         .carousel-track::-webkit-scrollbar { height: 8px; }
         .carousel-track::-webkit-scrollbar-track { background: transparent; }
-        .carousel-track::-webkit-scrollbar-thumb { background: var(--tallyfy-blue); border-radius: 4px; }
+        .carousel-track::-webkit-scrollbar-thumb { background: var(--edge); border-radius: var(--radius-thumb); }
+        /* a slide is one sheet with one hairline edge; the picture fills its top inside that edge */
         .carousel-slide {
             flex: 0 0 88%;
             max-width: 720px;
             scroll-snap-align: start;
             display: block;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            border: var(--line) solid var(--hair);
+            border-radius: var(--radius-panel);
             overflow: hidden;
-            background: var(--code-bg);
+            background: var(--sheet);
         }
         .carousel-slide img {
             display: block;
             width: 100%;
             height: auto;
-            background: #f0f0f0;
+            background: var(--band);
             pointer-events: none;
             user-select: none;
         }
         .carousel-slide .caption {
-            padding: 14px 18px;
-            font-size: 14px;
-            color: var(--muted);
-            border-top: 1px solid var(--border);
-            background: white;
+            padding: 24px;
+            font-size: var(--small-size);
+            line-height: 1.55;
+            color: var(--ink-soft);
+            border-top: var(--line) solid var(--hair);
+            text-wrap: pretty;
         }
         .carousel-slide .caption strong {
             display: block;
+            font-family: var(--heading);
+            font-weight: var(--strong-weight);
+            line-height: var(--subhead-line);
             color: var(--ink);
-            font-size: 15px;
+            font-size: var(--text-size);
             margin-bottom: 4px;
         }
         .carousel-hint {
-            font-size: 13px;
-            color: var(--muted);
+            font-size: var(--tiny-size);
+            color: var(--ink-soft);
             margin-bottom: 8px;
+            text-wrap: pretty;
         }
+        /* the arrows are a utility: soft words at rest, the sheet behind them on hover */
         .carousel-nav {
             display: flex;
-            gap: 8px;
+            gap: 12px;
             justify-content: flex-end;
-            margin-top: 4px;
+            margin-top: 8px;
         }
         .carousel-nav button {
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            width: 40px;
-            height: 40px;
-            border: 1px solid var(--border);
-            background: white;
-            border-radius: 50%;
-            color: var(--ink);
-            font-size: 18px;
+            padding: 12px 20px;
+            line-height: 1;
+            border: 0;
+            background: transparent;
+            border-radius: var(--radius-control);
+            color: var(--ink-soft);
+            font-size: var(--arrow-size);
+            font-weight: var(--medium-weight);
             cursor: pointer;
             font-family: inherit;
-            transition: border-color 0.15s, color 0.15s, background 0.15s;
+            transition: background-color 0.15s, transform 0.08s;
         }
-        .carousel-nav button:hover {
-            border-color: var(--tallyfy-blue);
-            color: var(--tallyfy-blue);
-            background: #f6f9fd;
-        }
-        .carousel-nav button:active { background: #eaf1fa; }
-        .carousel-nav button:focus-visible { outline: 2px solid var(--tallyfy-blue); outline-offset: 2px; }
+        .carousel-nav button:hover { background: var(--sheet); color: var(--ink); }
+        .carousel-nav button:active { transform: translateY(1px); }
         @media (min-width: 720px) {
             .carousel-slide { flex: 0 0 75%; }
         }
-        @media (max-width: 600px) {
-            .container { padding: 36px 20px 60px; }
-            h1 { font-size: 28px; }
-            .lead { font-size: 16px; }
-            .carousel { margin: 12px -20px 28px; padding: 0 20px; }
+        @media (max-width: 639px) {
+            .container { padding-top: 32px; padding-bottom: 64px; }
+            .lead { font-size: var(--lead-size-phone); margin-bottom: 48px; }
+            h2 { margin-top: 48px; margin-bottom: 16px; }
+            .endpoint { font-size: var(--small-size); padding: 16px; }
+            .prompts li { padding: 12px 16px; }
+            .clients { grid-template-columns: minmax(0, 1fr); }
+            .client, .carousel-slide .caption { padding: 16px; }
             .carousel-slide { flex: 0 0 92%; }
         }
     </style>
@@ -509,7 +452,7 @@ _LANDING_HTML = """<!DOCTYPE html>
 <div class="container">
 
     <header>
-        <img src="https://tallyfy.com/tallyfy-logo-icon.svg" alt="Tallyfy" />
+        """ + LOGO_SVG + """
         <div class="brand">Tallyfy MCP Server <span>&middot; for AI assistants</span></div>
     </header>
 
@@ -519,7 +462,7 @@ _LANDING_HTML = """<!DOCTYPE html>
 
     <p class="lead">
         Launch workflows, complete tasks, manage approvals, and update templates in
-        <a href="https://tallyfy.com/">Tallyfy</a> &mdash; all from natural conversation
+        <a href="https://tallyfy.com/">Tallyfy</a>, all from natural conversation
         with Claude, ChatGPT, Cursor, or any MCP-compatible AI client.
     </p>
 
@@ -645,7 +588,7 @@ curl -X POST {MCP_ENDPOINT} \\
     <p>
         Server health: <a href="/health"><code>/health</code></a> &middot;
         Privacy: <a href="/privacy"><code>/privacy</code></a> &middot;
-        Documentation: <a href="https://tallyfy.com/products/pro/integrations/mcp-server/">tallyfy.com/products/pro/integrations/mcp-server</a>
+        <a href="https://tallyfy.com/products/pro/integrations/mcp-server/">Documentation</a>
     </p>
 
     <div class="footer-links">
@@ -668,10 +611,11 @@ curl -X POST {MCP_ENDPOINT} \\
 # threading a "mode" flag through _render_landing_for_host would make one
 # template answer two questions.
 #
-# It carries the SAME visual language (tokens, header, badges, footer) copied
-# rather than shared, because the landing template is one string literal and
-# extracting a partial from it would be a large diff over a page nobody asked
-# to change.
+# Its values, shared rules, font links and logo come from routes/page_look.py,
+# the same as the landing page's and the privacy page's, joined into the literal
+# when this module loads (tallyfy/work-queue#5229). Until then each page carried
+# its own copy, and the copies had drifted (two different logos and three
+# title sizes). Only this page's own layout rules stay in the template below.
 _TOOLS_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -685,73 +629,47 @@ _TOOLS_HTML = """<!DOCTYPE html>
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}tools">
     <link rel="icon" href="https://tallyfy.com/favicon.ico">
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        :root {
-            --tallyfy-orange: #EE9A22;
-            --tallyfy-blue: #2E5C9B;
-            --tallyfy-green: #3FB65B;
-            --ink: #1a1a1a;
-            --muted: #5a5a5a;
-            --border: #e5e5e5;
-            --bg: #fff;
-            --code-bg: #f6f8fa;
+    """ + font_links() + """
+    <style>""" + page_style() + """
+        .container { max-width: calc(var(--measure-table) + 2 * var(--side)); margin: 0 auto; padding: 48px var(--side) 96px; }
+        h1, .lead { max-width: var(--measure-text); }
+        .cat-desc, .note { max-width: var(--measure-small); }
+        h1 { margin-bottom: 24px; }
+        .lead { font-size: var(--lead-size); line-height: 1.55; margin-bottom: 32px; }
+        h2 { margin-top: 64px; margin-bottom: 8px; scroll-margin-top: 16px; }
+        h2 .count {
+            font-family: var(--body);
+            font-size: var(--tiny-size);
+            font-weight: var(--medium-weight);
+            letter-spacing: 0;
+            color: var(--ink-soft);
+            margin-left: 8px;
         }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
-            line-height: 1.6;
-            color: var(--ink);
-            background: var(--bg);
-        }
-        .container { max-width: 980px; margin: 0 auto; padding: 56px 24px 80px; }
-        header { display: flex; align-items: center; gap: 16px; margin-bottom: 40px; }
-        header img { width: 40px; height: 40px; }
-        header .brand { font-weight: 600; font-size: 18px; color: var(--ink); }
-        header .brand span { color: var(--muted); font-weight: 400; }
-        h1 { font-size: 34px; line-height: 1.2; margin-bottom: 14px; letter-spacing: -0.02em; }
-        .lead { font-size: 17px; color: var(--muted); margin-bottom: 28px; max-width: 680px; }
-        h2 {
-            font-size: 20px; margin-top: 44px; margin-bottom: 6px;
-            letter-spacing: -0.01em; scroll-margin-top: 16px;
-        }
-        h2 .count { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 6px; }
-        .cat-desc { color: var(--muted); font-size: 14px; margin-bottom: 14px; }
-        a { color: var(--tallyfy-blue); }
-        table { width: 100%; border-collapse: collapse; font-size: 14px; }
-        th, td {
-            text-align: left; padding: 9px 12px;
-            border-bottom: 1px solid var(--border); vertical-align: top;
-        }
-        th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-        td:first-child { width: 270px; }
-        code {
-            font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;
-            font-size: 13px; background: var(--code-bg);
-            border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px;
-        }
-        .badges { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 30px; }
-        .badge {
-            display: inline-flex; align-items: center; gap: 7px;
-            border: 1px solid var(--border); border-radius: 999px;
-            padding: 5px 13px; font-size: 13px; color: var(--muted); text-decoration: none;
-        }
-        .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tallyfy-green); }
+        .cat-desc { color: var(--ink-soft); font-size: var(--small-size); margin-bottom: 16px; }
+        table { font-size: var(--small-size); }
+        th, td { line-height: 1.55; }
+        td:first-child { width: 280px; }
+        td code { font-size: var(--mono-size); }
+        .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
         .toc { margin: 0 0 12px; padding: 0; list-style: none;
-               display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 14px; }
-        .note {
-            background: var(--code-bg); border: 1px solid var(--border);
-            border-left: 3px solid var(--tallyfy-orange);
-            border-radius: 8px; padding: 13px 16px; margin: 26px 0; font-size: 14px;
-        }
-        .footer-links {
-            margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--border);
-            display: flex; flex-wrap: wrap; gap: 18px; font-size: 14px;
-        }
-        @media (max-width: 640px) {
-            .container { padding: 32px 16px 56px; }
-            h1 { font-size: 27px; }
-            td:first-child { width: auto; }
-            th, td { padding: 8px 6px; }
+               display: flex; flex-wrap: wrap; gap: 12px 24px; font-size: var(--small-size); }
+        .note { margin-top: 32px; }
+        @media (max-width: 639px) {
+            .container { padding-top: 32px; padding-bottom: 64px; }
+            .lead { font-size: var(--lead-size-phone); }
+            h2 { margin-top: 48px; }
+            /* each tool as one row: its name over its description, 14px from the row's hairlines
+               and 20px from the table's sides, with 8px between the two */
+            table, thead, tbody, tr, th, td { display: block; }
+            thead tr { display: flex; border-bottom: var(--line) solid var(--hair); }
+            th { border-bottom: 0; }
+            tbody tr { border-bottom: var(--line) solid var(--hair); }
+            tbody tr:last-child { border-bottom: 0; }
+            td { border-bottom: 0; }
+            td:first-child { width: auto; padding-bottom: 4px; }
+            /* a long path in a description breaks rather than pushing the page sideways */
+            td { overflow-wrap: anywhere; }
+            td + td { padding-top: 4px; }
         }
     </style>
 </head>
@@ -760,7 +678,7 @@ _TOOLS_HTML = """<!DOCTYPE html>
 <div class="container">
 
     <header>
-        <img src="https://tallyfy.com/favicon.ico" alt="Tallyfy">
+        """ + LOGO_SVG + """
         <div class="brand">Tallyfy <span>MCP Server</span></div>
     </header>
 
