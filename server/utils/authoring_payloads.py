@@ -444,6 +444,13 @@ class KickoffFieldCreateData(_CaptureCommon):
     required: bool = Field(
         description="Mandatory or not. Pass False explicitly; there is NO default"
     )
+    position: int = Field(
+        default=None,
+        description=(
+            "1-based place in the kick-off form, as in reorder_kickoff_fields. "
+            "Later fields move down one. Below 1 goes first; past the end or absent goes last"
+        ),
+    )
 
 
 class KickoffFieldUpdateData(_CaptureCommon):
@@ -457,6 +464,13 @@ class KickoffFieldUpdateData(_CaptureCommon):
         default=None,
         json_schema_extra={"enum": _FIELD_TYPES},
         description="Can be changed in place; send any options or columns the new type needs",
+    )
+    position: int = Field(
+        default=None,
+        description=(
+            "1-based place to move the field to, as in reorder_kickoff_fields. Below 1 "
+            "goes first, past the end goes last; absent or its current position keeps it"
+        ),
     )
 
 

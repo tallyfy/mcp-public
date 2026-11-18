@@ -3,6 +3,7 @@ Form Field Management Tools
 Tools for managing form fields in templates
 """
 
+import re
 from typing import Annotated, Final, List, Literal, Optional, Union
 
 from fastmcp.exceptions import ToolError
@@ -309,6 +310,125 @@ def _move_kickoff_field_to_step(sdk, org_id, template_id, field_id, to_step, pos
         },
         structured_content=None,
     )
+
+
+_POSITION_TEXT = re.compile(r"([+-]?)([0-9]+)(?:\.0*)?")
+# Past this many digits a number is past the end of any form. Capping it keeps int()
+# far from Python's 4300-digit limit for converting a string.
+_POSITION_DIGITS = 18
+
+
+def _shown_short(value, limit=60):
+    """``repr(value)``, cut to ``limit`` characters, for quoting a refused value in an error."""
+    shown = repr(value)
+    return shown if len(shown) <= limit else shown[:limit - 3] + "..."
+
+
+def _take_kickoff_position(field_data):
+    """Take the caller's ``position`` out of a kick-off ``field_data`` dict.
+
+    api-v2 numbers a template write's ``prerun`` list by its order and overwrites
+    any ``position`` an entry carries (``Preruns::save()``,
+    ``$prerun->position = $position``, on api-v2 ``master`` and ``production``).
+    So a position only takes effect as the field's place in the list the tool
+    sends, and it is never forwarded as sent (tallyfy/mcp#1814).
+
+    Returns the 1-based position, or None for no position. Lenient parsing, as
+    tool-contract-rules rules 4 and 17 ask, and nothing that saved before this
+    change is refused now:
+
+    - absent, null, an empty string or a boolean: no position (api-v2's
+      ``integer`` rule refused null and false, and saved true as a position it
+      then overwrote, so reading them as no position refuses nothing);
+    - a whole number, a whole-number float (``2.0``) or a string of digits with
+      an optional sign or ``.0`` (``"2"``, ``"+2"``, ``"2.0"``, ``"1234567890"``);
+    - anything below 1 means the first place, as 0 and negatives were saved, and
+      anything past the end means the last.
+
+    Refuses only what api-v2 already refused, a value that is not a whole
+    number (``1.5``, ``"first"``), before anything is read or sent.
+    """
+    raw = field_data.pop("position", None)
+    if raw is None or isinstance(raw, bool) or (isinstance(raw, str) and not raw.strip()):
+        return None
+    position = None
+    if isinstance(raw, int):
+        position = raw
+    elif isinstance(raw, float) and raw.is_integer():
+        position = int(raw)
+    elif isinstance(raw, str):
+        match = _POSITION_TEXT.fullmatch(raw.strip())
+        if match:
+            sign, digits = match.groups()
+            digits = digits.lstrip("0") or "0"
+            magnitude = int(digits) if len(digits) <= _POSITION_DIGITS else 10 ** _POSITION_DIGITS
+            position = -magnitude if sign == "-" else magnitude
+    if position is None:
+        raise ToolError(
+            f"field_data 'position' must be a whole number, the 1-based place in the "
+            f"kick-off form (the numbering reorder_kickoff_fields uses). Got {_shown_short(raw)}. "
+            f"Nothing was sent."
+        )
+    return max(position, 1)
+
+
+def _names_no_field(value):
+    """True for an ``id`` value that names no field: null, a boolean, or an empty string."""
+    return value is None or isinstance(value, bool) or (isinstance(value, str) and not value.strip())
+
+
+def _same_field_id(a, b):
+    """Whether two field ids name the same field, case and surrounding spaces aside."""
+    return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _take_kickoff_field_id(field_data, field_id):
+    """Take any ``id`` out of an ``update_kickoff_field`` ``field_data`` dict (tallyfy/mcp#1821).
+
+    The tool copies ``field_data`` onto the field it edits, so an ``id`` there would decide
+    which field the write names. Then ``field_id``'s field would be left out of the list,
+    which api-v2 without tallyfy/api-v2#12159 deletes, and the other field sent twice.
+
+    An ``id`` that names no field (``_names_no_field``) or names ``field_id`` changes nothing
+    and is removed. Any other ``id`` is refused before anything is read or sent: the caller
+    and ``field_id`` disagree about which field this is, and applying the change to either
+    one is a guess. Returns whether ``field_data`` carried an ``id``.
+    """
+    if "id" not in field_data:
+        return False
+    sent = field_data.pop("id")
+    if _names_no_field(sent) or _same_field_id(sent, field_id):
+        return True
+    raise ToolError(
+        f"field_data 'id' {_shown_short(sent)} is not field_id '{field_id}'. update_kickoff_field edits "
+        f"the field that field_id names, and an id in field_data cannot change which field "
+        f"that is. Nothing was sent. Leave 'id' out of field_data, or call "
+        f"update_kickoff_field with field_id set to the field you mean."
+    )
+
+
+def _renumber_kickoff_fields(fields):
+    """Set every entry's ``position`` to its 1-based place in the list.
+
+    api-v2 saves a template write's ``prerun`` list in list order and overwrites
+    any ``position`` an entry carries (``Preruns::save()``), so writing the same
+    numbers keeps the payload from contradicting the order it sets.
+    """
+    for number, entry in enumerate(fields, start=1):
+        entry["position"] = number
+
+
+def _place_kickoff_field(fields, field, position=None):
+    """Insert ``field`` at the 1-based ``position`` of the kick-off list ``fields``.
+
+    ``field`` must not be in ``fields``. No position, or one past the end, puts
+    it last, and one below 1 puts it first. The list is then renumbered
+    (``_renumber_kickoff_fields``).
+    """
+    last = len(fields) + 1
+    place = last if position is None else min(max(position, 1), last)
+    fields.insert(place - 1, field)
+    _renumber_kickoff_fields(fields)
 
 
 def register_form_fields_tools(mcp):
@@ -1110,9 +1230,15 @@ REQUIRED: 'template_id' and 'step_id'.""",
         read-only ``alias``, ``increment_id`` or timestamps), and the SDK
         ``Template`` for ``_preserved_assignment_buckets``.
 
-        A template write REPLACES the kick-off form (``Preruns::save()`` deletes a
-        field the list leaves out), so a ``prerun`` the read did not carry (None,
-        SDK 4.0) is refused: sending ``[]`` or a partial list would wipe the form.
+        Until tallyfy/api-v2#12159 a template write deleted every kick-off field
+        its list left out, unless a rule read it. With that change it keeps them,
+        and ``delete_kickoff_field`` is the only delete. A server without it still
+        deletes, so the callers send the whole list back either way. A ``prerun``
+        the read did not carry (None, SDK 4.0) is refused, because every caller
+        rebuilds the list from it: ``add_kickoff_field`` would send only the new
+        field, which deletes the rest on a server without #12159 and puts the new
+        field first on one with it, and ``update_kickoff_field`` and
+        ``reorder_kickoff_fields`` would report an existing field as not found.
         ChecklistTransformer always sends ``prerun`` and ``title``
         (ChecklistTransformer.php:44, 51).
         """
@@ -1179,12 +1305,14 @@ CONVENIENCE ALIASES: assignee, assignee_picker, member, member_picker → assign
 
 CONDITIONAL REQUIRED `field_data` KEYS:
   - dropdown / multiselect: REQUIRE `options`, a list of {text, optional integer id}. `label` is accepted as an alias for `text`.
-  - radio: REQUIRES `options` with AT LEAST 2 entries, a list of {text, optional integer id}.
+  - radio: the same, with AT LEAST 2 options.
   - table: REQUIRES `columns`, a list of {label, optional id}
 
 ALWAYS-REQUIRED `field_data` KEYS: `field_type`, `label`, `required` (bool). Pass `required=False` for an optional field; there is NO default.
 Optional: guidance, position, collect_time, use_wysiwyg_editor, field_validation,
           default_value, default_value_enabled, prefix, suffix, settings.
+`position` is 1-based, as in reorder_kickoff_fields; later fields move down one.
+Below 1 goes first; past the end or absent adds it last.
 
 CORRECT usage:
   add_kickoff_field(template_id="abc...",
@@ -1192,7 +1320,7 @@ CORRECT usage:
 
   add_kickoff_field(template_id="abc...",
     field_data={"field_type":"dropdown","label":"Priority","required":true,
-                "options":[{"id":1,"text":"High"},{"id":2,"text":"Medium"},{"id":3,"text":"Low"}]})
+                "options":[{"text":"High"},{"text":"Low"}]})
 
 """,
         tags=["forms", "fields", "kickoff", "prerun", "write", "configuration"],
@@ -1235,6 +1363,14 @@ CORRECT usage:
                 "field_data must include 'required' (bool): whether the field is "
                 "mandatory. Pass required=False for an optional field; there is no default."
             )
+        position = _take_kickoff_position(field_data)
+        # A new field has no id yet. api-v2 reads an entry with an id as an existing field:
+        # it writes over that field of this template, or skips the entry when the id is
+        # another template's, and either way no field is added (tallyfy/mcp#1821). So the id
+        # never goes out. One that names a field on this form is refused once the form is
+        # read, since the caller may have meant to change that field; any other is dropped
+        # and the field is added as asked.
+        sent_id = field_data.pop("id", None)
 
         ft = field_data.get("field_type", "")
         if ft in _FIELD_TYPE_ALIASES:
@@ -1275,7 +1411,21 @@ CORRECT usage:
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             title, existing, template = _get_template_and_prerun(sdk, org_id, template_id)
-            existing.append(field_data)
+            if not _names_no_field(sent_id):
+                same = next(
+                    (f for f in existing if f.get("id") and _same_field_id(f["id"], sent_id)), None
+                )
+                if same is not None:
+                    raise ToolError(
+                        f"field_data 'id' {_shown_short(sent_id)} is the kick-off field "
+                        f"{same.get('label')!r} on this template, and add_kickoff_field only adds "
+                        f"a new field. Nothing was sent. To change that field, call "
+                        f"update_kickoff_field with field_id {same['id']!r}; to add a new field, "
+                        f"leave 'id' out."
+                    )
+            # No position adds it last, as before; either way every entry is numbered
+            # by its place.
+            _place_kickoff_field(existing, field_data, position)
             result = sdk.update_template_metadata(
                 org_id, template_id, title=title, prerun=existing,
                 **_preserved_assignment_buckets(template, template_id),
@@ -1300,6 +1450,11 @@ IMMUTABLE: id, alias - cannot be changed. `field_type` CAN be changed in place (
 
 AUTO-FILLED: This tool fetches the current field and merges your changes in, so you
 only need to pass the properties you want to change.
+
+POSITION: the 1-based place to move this field to, the same numbering as
+reorder_kickoff_fields (1 is the first field). The other fields keep their order.
+Below 1 moves it first, past the end moves it last. Leave it out, or send the
+field's current position, to keep it where it is.
 
 CORRECT usage:
   update_kickoff_field(template_id="abc...", field_id="def...",
@@ -1339,8 +1494,13 @@ CORRECT usage:
         Returns:
             Updated template object
         """
+        had_id = isinstance(field_data, dict) and _take_kickoff_field_id(field_data, field_id)
         if not field_data:
-            raise ToolError("field_data must include at least one property to update")
+            raise ToolError(
+                "field_data must include at least one property to update"
+                + ("; its 'id' only names the field, which field_id already does" if had_id else "")
+            )
+        position = _take_kickoff_position(field_data)
 
         # When the caller explicitly sets field_type, apply the same guards
         # as add_kickoff_field: resolve aliases and reject types that would
@@ -1376,8 +1536,10 @@ CORRECT usage:
                 )
 
             # The field's stored type, captured BEFORE the merge, so a real field_type CHANGE
-            # is told apart from an echo of the current type (Bugbot @385).
+            # is told apart from an echo of the current type (Bugbot @385). Its stored
+            # position likewise, so an echoed position is not read as a move.
             stored_field_type = target.get("field_type")
+            stored_position = target.get("position")
 
             # Normalize any option/column dicts the caller supplied to the shapes
             # api-v2 requires (#627) via the shared helpers, so a label-keyed or
@@ -1416,6 +1578,22 @@ CORRECT usage:
                         raise ToolError(
                             f"Each option for field_type '{ft_final}' must have a 'text' (or 'label') field"
                         )
+
+            # Sending back the position the field already has is not a move: a caller
+            # that echoes what get_kickoff_fields showed must not reorder a form whose
+            # stored positions have gaps.
+            moves = position is not None and position != stored_position
+            if moves:
+                existing = [f for f in existing if f is not target]
+                _place_kickoff_field(existing, target, position)
+            elif not field_data:
+                # Only a null, empty, boolean or echoed position is left (any id was the
+                # field's own and is gone), so nothing changes. A write would only touch
+                # last_updated, so answer with the form as read instead.
+                return ToolResult(
+                    content=serialize_dataclass(template),
+                    structured_content=None
+                )
 
             result = sdk.update_template_metadata(
                 org_id, template_id, title=title, prerun=existing,
@@ -1577,19 +1755,17 @@ CORRECT usage:
 
             fields_by_id = {f.get("id"): f for f in existing if f.get("id")}
 
-            # Update each item's `position` field as we rebuild the list — Tallyfy's
-            # API derives display order from the `position` integer on each prerun
-            # item, NOT from array index alone. The sibling `reorder_form_fields`
-            # tool above writes explicit `{capture_id, position}` pairs for the same
-            # reason. BugBot finding on PR #496: "reorders array but ignores position
-            # field on items; UI may still show old order" — addressed by writing
-            # positions explicitly here.
+            # Update each item's `position` field as we rebuild the list. api-v2
+            # numbers a template write's `prerun` list by its order and overwrites
+            # any `position` an entry carries (Preruns::save()), so the list order is
+            # what moves the fields; the positions are written to match, so nothing in
+            # the payload contradicts that order (tallyfy/mcp#1814). BugBot finding on
+            # PR #496: "reorders array but ignores position field on items; UI may
+            # still show old order" was addressed by writing positions explicitly here.
             reordered = []
-            for pos, fid in enumerate(field_order, start=1):
+            for fid in field_order:
                 if fid in fields_by_id:
-                    item = fields_by_id.pop(fid)
-                    item["position"] = pos
-                    reordered.append(item)
+                    reordered.append(fields_by_id.pop(fid))
                 else:
                     raise ToolError(
                         f"Field '{fid}' not found in template kickoff fields. "
@@ -1597,13 +1773,11 @@ CORRECT usage:
                     )
 
             # Append any fields the caller omitted from field_order, preserving their
-            # relative order and continuing the position sequence.
-            next_pos = len(reordered) + 1
+            # relative order, then number every entry by its place.
             for f in existing:
                 if f.get("id") in fields_by_id:
-                    f["position"] = next_pos
                     reordered.append(f)
-                    next_pos += 1
+            _renumber_kickoff_fields(reordered)
 
             result = sdk.update_template_metadata(
                 org_id, template_id, title=title, prerun=reordered,
