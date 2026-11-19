@@ -1331,7 +1331,8 @@ task to any existing process that allows ad-hoc tasks; otherwise the API refuses
 
 form_fields: questions on the task. Each entry needs label, field_type and
 required (explicit - no default); dropdown/radio/multiselect also need options
-(radio: 2+). Read answers back with get_task.
+(radio: 2+). date: collect_time=False for no time. Read answers back with
+get_task.
   form_fields=[{"label": "Hours worked", "field_type": "text", "required": True}]""",
         tags={"tasks", "workflow", "create", "write"},
         annotations=ToolAnnotations(
@@ -1384,9 +1385,11 @@ required (explicit - no default); dropdown/radio/multiselect also need options
                 person. Groups are expanded to one task per member (optional)
             run_id: 32-char hex process (run) ID to attach this ad-hoc task to an
                 EXISTING process instead of a new container (optional)
-            form_fields: Field definitions to put on the task. Each entry needs
-                'label', 'field_type' and 'required'; choice types also need
-                'options' (optional)
+            form_fields: Field definitions to put on the task (optional). Each
+                entry needs 'label', 'field_type' and 'required'; choice types
+                also need 'options'. A 'date' field also takes 'collect_time'
+                (bool): True asks for a time as well as the date, False asks
+                for the date only. Left out, Tallyfy stores True
 
         Returns:
             Created Task as a dictionary, or {run_id, task_count, tasks} when
