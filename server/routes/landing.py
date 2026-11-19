@@ -289,10 +289,12 @@ _LANDING_HTML = """<!DOCTYPE html>
     <meta name="description" content="Run your operations from your AI assistant. The Tallyfy MCP server exposes {TOOL_COUNT} tools for workflow automation across Claude, ChatGPT, Cursor, and more.">
     <meta property="og:title" content="Tallyfy MCP Server">
     <meta property="og:description" content="Workflow automation for AI assistants. Connect Tallyfy to Claude, ChatGPT, Cursor, and any MCP-compatible client.">
-    <meta property="og:image" content="https://tallyfy.com/images/press/tallyfy-logo.png">
+    <meta property="og:image" content="https://tallyfy.com/brand/v1/tallyfy-card-default-v1.png">
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}">
-    <link rel="icon" href="https://tallyfy.com/favicon.ico">
+    <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-favicon-v1.ico" sizes="32x32">
+    <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-icon-v1.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="https://tallyfy.com/brand/v1/tallyfy-touch-180-v1.png">
     """ + font_links() + """
     <style>""" + page_style() + """
         .container { max-width: calc(var(--measure) + 2 * var(--side)); margin: 0 auto; padding: 48px var(--side) 96px; }
@@ -518,8 +520,8 @@ _LANDING_HTML = """<!DOCTYPE html>
 
     <p class="carousel-hint">Real screenshots from claude.ai with the Tallyfy connector active. Use the arrows below or swipe to see all four.</p>
 
-    <div class="carousel" aria-label="Tallyfy MCP screenshots in Claude">
-        <div class="carousel-track" id="carousel-track">
+    <div class="carousel">
+        <div class="carousel-track" id="carousel-track" tabindex="0" role="region" aria-label="Tallyfy MCP screenshots in Claude">
             <div class="carousel-slide">
                 <img src="https://screenshots.tallyfy.com/tallyfy/pro/mcp-claude-template-creation.png" alt="Claude creating a 7-step Business Trip Request template in Tallyfy with 5 automation rules matching a flowchart" loading="lazy" />
                 <div class="caption">
@@ -625,10 +627,12 @@ _TOOLS_HTML = """<!DOCTYPE html>
     <meta name="description" content="Every tool the Tallyfy MCP server exposes to an AI assistant, grouped by category. Generated from the running server.">
     <meta property="og:title" content="Tallyfy MCP Server: the full tool list">
     <meta property="og:description" content="Every tool the Tallyfy MCP server exposes to an AI assistant, grouped by category.">
-    <meta property="og:image" content="https://tallyfy.com/images/press/tallyfy-logo.png">
+    <meta property="og:image" content="https://tallyfy.com/brand/v1/tallyfy-card-default-v1.png">
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}tools">
-    <link rel="icon" href="https://tallyfy.com/favicon.ico">
+    <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-favicon-v1.ico" sizes="32x32">
+    <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-icon-v1.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="https://tallyfy.com/brand/v1/tallyfy-touch-180-v1.png">
     """ + font_links() + """
     <style>""" + page_style() + """
         .container { max-width: calc(var(--measure-table) + 2 * var(--side)); margin: 0 auto; padding: 48px var(--side) 96px; }
