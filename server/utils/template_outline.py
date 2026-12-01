@@ -10,7 +10,8 @@ So when a whole template is over the ceiling, this module shrinks every part of
 it before any step is dropped:
 
 * every step becomes an outline: id, position, title, stage, assignee summary,
-  deadline, form field labels and a hidden-at-launch flag;
+  deadline, form field labels, the template it launches (``bp_to_launch``) and
+  a hidden-at-launch flag;
 * every rule becomes one line naming the step and field ids it reads and the
   step ids it acts on;
 * every kickoff field keeps only id, label, alias, type and required.
@@ -193,6 +194,24 @@ def _deadline_summary(step: Dict[str, Any], position_of: Dict[str, int]) -> Opti
     return f"{deadline.get('value')} {deadline.get('unit') or 'days'} {direction} {where}"
 
 
+def _launch_summary(step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The template this step starts when its task completes, if any.
+
+    Kept in the outline because a step that launches another template is how
+    one checklist "refers to" another (a support question, tallyfy/mcp#1850), and
+    dropping it would hide that link from a model reading a large template.
+    ``tasks_within_process`` is kept only when true: it means the launched
+    template's steps join this process instead of starting a new one.
+    """
+    target = step.get("bp_to_launch")
+    if not isinstance(target, dict) or not target.get("id"):
+        return None
+    summary: Dict[str, Any] = {"id": target["id"]}
+    if target.get("tasks_within_process"):
+        summary["tasks_within_process"] = True
+    return summary
+
+
 def outline_step(
     step: Dict[str, Any],
     *,
@@ -218,6 +237,9 @@ def outline_step(
     ]
     if labels:
         out["fields"] = labels
+    launch = _launch_summary(step)
+    if launch:
+        out["bp_to_launch"] = launch
     if hidden:
         out["hidden"] = True
     return out

@@ -219,11 +219,25 @@ class DownstreamTokenError(Exception):
     that guard this label rots into the single literal ``"unknown"``, which is
     live in this repo today on ``mcp_server_tool_errors_total{error_type}`` and
     is tracked as #603.
+
+    ``status_code`` and ``response_data`` are api-v2's answer, set only when it
+    answered with a status other than 200 (``reason="http_status"``), and None
+    otherwise. ``utils.auth_context`` reads them so that a 401 here, api-v2
+    refusing the caller's login, is answered the way a 401 from any other
+    api-v2 request is: with the 401 challenge (#1569).
     """
 
-    def __init__(self, message: str, reason: str = "unknown"):
+    def __init__(
+        self,
+        message: str,
+        reason: str = "unknown",
+        status_code: Optional[int] = None,
+        response_data: Any = None,
+    ):
         super().__init__(message)
         self.reason = reason
+        self.status_code = status_code
+        self.response_data = response_data
 
 
 # --------------------------------------------------------------------------
@@ -312,6 +326,25 @@ def cache_size() -> int:
 # The exchange
 # --------------------------------------------------------------------------
 
+def _answer_body(response: httpx.Response) -> Any:
+    """api-v2's answer body: parsed JSON when it is JSON, its text otherwise.
+
+    The same reading the SDK gives a failed answer (``tallyfy/core.py``,
+    ``_make_request``), so the error built from it reads like the SDK's.
+
+    Never raises. It runs while building the error that ``shadow`` swallows,
+    and an exception here would escape in the one mode that must never cause
+    a failure.
+    """
+    try:
+        return response.json()
+    except Exception:
+        try:
+            return response.text
+        except Exception:
+            return None
+
+
 def _post_exchange(subject_token: str) -> Dict[str, Any]:
     """One HTTP round trip. Raises DownstreamTokenError on anything unusable.
 
@@ -360,6 +393,8 @@ def _post_exchange(subject_token: str) -> Dict[str, Any]:
         raise DownstreamTokenError(
             f"token exchange returned HTTP {response.status_code}",
             reason="http_status",
+            status_code=response.status_code,
+            response_data=_answer_body(response),
         )
 
     # Everything below is parsing a body we do not control, so it is wrapped

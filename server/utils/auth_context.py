@@ -259,6 +259,10 @@ def get_authenticated_credentials() -> Tuple[str, str]:
             than the verified token's ``org_id`` claim.
         MissingOrgIdError: If no org_id can be resolved from the JWT claim,
             header, persistent user→org cache, or TALLYFY_ORG_ID env var.
+        ToolError: In ``enforce``, if the token exchange answers 401 about the
+            login. The request is already flagged for the 401 challenge
+            (``_answer_a_refused_exchange``, #1569).
+        DownstreamTokenError: In ``enforce``, for any other exchange failure.
         Exception: If no access token is present (auth middleware misconfigured).
     """
     access_token = get_access_token()
@@ -336,17 +340,6 @@ def get_authenticated_credentials() -> Tuple[str, str]:
     _record_freshness(access_token.token)
     _warn_if_already_expired(token_claims, token_hint)
 
-    # Mark that this request actually resolved a credential to present upstream.
-    # DownstreamAuthChallengeMiddleware's circuit breaker resets a session's
-    # challenge count only on a success that got this far, because `initialize`
-    # and `tools/list` never touch api-v2 and so succeed happily on a dead
-    # credential. Resetting on those would defeat the breaker entirely while
-    # every test still passed. This return is the single chokepoint -- 132 call
-    # sites reach it, including tools/api_fallback.py, which builds its own
-    # Authorization header from the value.
-    from middleware.downstream_auth_challenge import note_credential_presented
-    note_credential_presented()
-
     # The MCP specification forbids presenting the caller's own token to the
     # upstream API (2026-07-28, "Access Token Privilege Restriction", and again
     # in "Token Handling"). Swap it for a short-lived downstream token that
@@ -359,10 +352,122 @@ def get_authenticated_credentials() -> Tuple[str, str]:
     # missing one.
     #
     # Inert unless MCP_DOWNSTREAM_TOKEN_EXCHANGE is set; the default is "off".
-    from utils.downstream_token import get_downstream_token
-    api_key = get_downstream_token(access_token.token, org_id, token_claims)
+    from utils.downstream_token import DownstreamTokenError, get_downstream_token
+    try:
+        api_key = get_downstream_token(access_token.token, org_id, token_claims)
+    except DownstreamTokenError as error:
+        # Raises for a 401 about the login (#1569); returns for anything else,
+        # which keeps the exchange's own error and today's handling of it.
+        _answer_a_refused_exchange(error)
+        raise
+
+    # Mark that this request actually resolved a credential to present upstream.
+    # DownstreamAuthChallengeMiddleware's circuit breaker resets a session's
+    # challenge count only on a success that got this far, because `initialize`
+    # and `tools/list` never touch api-v2 and so succeed happily on a dead
+    # credential. Resetting on those would defeat the breaker entirely while
+    # every test still passed. This return is the single chokepoint -- 132 call
+    # sites reach it, including tools/api_fallback.py, which builds its own
+    # Authorization header from the value.
+    #
+    # It comes AFTER the exchange (#1569). In enforce a failed exchange presents
+    # nothing upstream, and marking it first let the 200 that carries its error
+    # reset the breaker as if a call had reached api-v2.
+    from middleware.downstream_auth_challenge import note_credential_presented
+    note_credential_presented()
 
     return api_key, org_id
+
+
+def _sdk_failure_message(status_code: int, body) -> str:
+    """The message the SDK gives a failed answer (``tallyfy/core.py``, ``_make_request``)."""
+    message = f"API request failed with status {status_code}"
+    if isinstance(body, dict) and "message" in body:
+        return f"{message}: {body['message']}"
+    if isinstance(body, dict) and "detail" in body:
+        return f"{message}: {body['detail']}"
+    if isinstance(body, str) and body.strip():
+        return f"{message}: {body.strip()}"
+    return message
+
+
+def _answer_a_refused_exchange(error: Exception) -> None:
+    """Answer a 401 from the token exchange as a 401 from api-v2 is answered (#1569).
+
+    In ``enforce`` the exchange runs before the tool sends anything to api-v2,
+    and api-v2's ``auth:api`` guard answers it 401 when it no longer accepts
+    the caller's login (``routes/api.php``, the ``token-exchange`` route). That
+    is the same fact as a 401 from any other api-v2 request, so it gets the same
+    answer: ``handle_tallyfy_errors`` flags the request, the MCP server answers
+    HTTP 401 with the ``WWW-Authenticate`` challenge, and an MCP client or the
+    chat host signs in again. Until #1569 it reached the client on HTTP 200 as
+    "token exchange returned HTTP 401", which nothing reads as a refused login.
+
+    The challenge is decided HERE, where every credential is resolved, and not
+    in each tool's own decorator, because three callers do not reach that
+    decorator with this error: the two fallback tools are ``async`` (the
+    decorator's ``try`` returns their coroutine without awaiting it), and org
+    memory catches every failure of this call. With the request flagged here,
+    each of them still answers HTTP 401. The text is the one the decorator
+    writes for an api-v2 401. The operation name is a literal so that
+    ``tests/regression/test_login_refusal_texts_match_the_server.py``, which
+    checks every server text against the chat host's reader, finds it.
+
+    Returns without raising for anything else, so the caller re-raises the
+    exchange's own error: another status, a transport failure, a missing
+    secret, a 401 whose body the reading cannot parse (as org memory's
+    membership check does), a 401 ``is_credential_401`` says a new login cannot
+    fix, and a 401 in ``_EXCHANGE_CONFIGURATION_401_MESSAGES``. That last one is
+    api-v2 refusing this server's own ``X-Tallyfy-Proxy-Auth`` secret, a
+    configuration fault a new login cannot fix, so a challenge would only send
+    every client round the OAuth loop. A sync tool's decorator then logs the
+    exchange's error at ERROR, as before #1569.
+    """
+    if getattr(error, "status_code", None) != 401:
+        return
+
+    body = getattr(error, "response_data", None)
+    refusal = TallyfyError(
+        _sdk_failure_message(401, body), status_code=401, response_data=body
+    )
+
+    from utils.fastmcp_errors import handle_tallyfy_errors, is_credential_401
+
+    try:
+        if _primary_message(body) in _EXCHANGE_CONFIGURATION_401_MESSAGES:
+            return
+        if not is_credential_401(refusal):
+            return
+    except Exception:
+        return
+
+    @handle_tallyfy_errors("sign in to the Tallyfy API with your login")
+    def answer():
+        raise refusal from error
+
+    answer()
+
+
+#: 401 bodies from the token exchange that are about THIS SERVER, not the
+#: caller's login (#1569). Compared with case folded and surrounding space
+#: stripped, as ``utils.fastmcp_errors`` compares a 401's message. Kept here
+#: and not in that module's ``_NON_CREDENTIAL_401_MESSAGES``, which reads
+#: every tool's api-v2 401, so it can only ever decide the exchange.
+_EXCHANGE_CONFIGURATION_401_MESSAGES = frozenset({
+    # api-v2 app/Http/Requests/Mcp/McpTokenExchangeRequest.php
+    #   abort(401, __('auth.unauthenticated'));
+    # lang/en/auth.php renders the key as this sentence, and api-v2 sets no
+    # locale per request (only app/Mail/MjmlMailable.php calls setLocale). The
+    # route's auth:api guard runs first, so a refused LOGIN answers Laravel's
+    # "Unauthenticated." before this check is reached.
+    "you must be logged in to perform this action.",
+})
+
+
+def _primary_message(body) -> str:
+    """The exchange answer's message, case folded and stripped, or ''."""
+    message = body.get("message") if isinstance(body, dict) else body
+    return message.strip().lower() if isinstance(message, str) else ""
 
 
 def get_user_id_from_token() -> Optional[str]:

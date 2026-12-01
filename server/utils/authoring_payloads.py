@@ -212,6 +212,10 @@ class _Payload(BaseModel):
 # and UpdateStepRequest rule sets. The two contracts differ in BOTH directions
 # and must not be harmonised: create carries `position` and `tags`, update
 # carries `bp_to_launch` and the three `ai_*` keys and REFUSES `position`.
+# api-v2's create rules accept `bp_to_launch` too, but the tallyfy SDK 4.0.0
+# step create path does not forward it (its STEP_FIELDS lacks the key), so
+# add_step_to_template refuses it by name and points at update_step
+# (tallyfy/mcp#1850).
 # `tests/regression/test_authoring_payload_schemas.py` pins each model against
 # the whitelist its tool actually enforces, so the two cannot drift apart
 # silently.
@@ -234,6 +238,37 @@ class StepDeadline(_Payload):
         description=(
             "Anchor: 'start_run' for process launch, else another step's 32-hex id"
         )
+    )
+
+
+class StepBpToLaunch(_Payload):
+    """The template this step launches when its task completes.
+
+    api-v2's LaunchRun observer reads it on task completion. The launch is
+    skipped, with a comment on the task saying why, when that template has a
+    required kickoff field or is archived.
+    """
+
+    id: str = Field(
+        description=(
+            "32-hex id of the template to launch. It must have no required "
+            "kickoff fields"
+        )
+    )
+    default_name_format: str = Field(
+        default=None,
+        description=(
+            "Name for the launched process, up to 550 characters. It may use "
+            "this process's kickoff answers; the launched kickoff form starts empty"
+        ),
+    )
+    tasks_within_process: bool = Field(
+        default=None,
+        description=(
+            "True adds the template's steps as tasks to THIS process, right after "
+            "this task, instead of starting a new process. Not allowed for the "
+            "step's own template, nor twice for one template in a template"
+        ),
     )
 
 
@@ -313,8 +348,11 @@ class StepUpdateData(_StepCommon):
     """
 
     title: str = Field(default=None, description="Step name. Passing this renames it")
-    bp_to_launch: str = Field(
-        default=None, description="Template id this step launches"
+    bp_to_launch: StepBpToLaunch = Field(
+        default=None,
+        description=(
+            "Start another template when this step's task completes"
+        ),
     )
     ai_assigned: bool = Field(default=None)
     ai_allowed_app_keys: List[str] = Field(default=None)

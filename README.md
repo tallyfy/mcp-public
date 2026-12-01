@@ -3,7 +3,17 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![MCP](https://img.shields.io/badge/Model_Context_Protocol-server-5A45FF.svg)](https://modelcontextprotocol.io)
 
-The official [Model Context Protocol](https://modelcontextprotocol.io) server for **[Tallyfy](https://tallyfy.com)**, the workflow and process automation platform. It lets any MCP-capable AI assistant run your operations: create and track tasks, launch and advance processes, read and edit templates, fill form fields, manage people and groups, and search across your organization, all through your own authenticated Tallyfy account.
+<!-- product-summary:start -->
+The official [Model Context Protocol](https://modelcontextprotocol.io) server for
+**[Tallyfy](https://tallyfy.com)**, the workflow and process automation platform. It lets
+any MCP-capable AI assistant run your operations: create and track tasks, launch and
+advance processes, read and edit templates, fill form fields, manage people and groups,
+and search across your organization, all through your own authenticated Tallyfy account.
+
+Every tool, grouped by area with the live count, is listed at
+https://mcp.tallyfy.com/tools. The AI chat inside Tallyfy uses the same tools and the
+same guidance, which is written once, in `server/guidance/`.
+<!-- product-summary:end -->
 
 > **This repository is an automatically published, read-only mirror.** The canonical source is maintained privately by Tallyfy and a sanitized, server-only snapshot is published here on every production release. Please do not open pull requests against this mirror (they cannot be merged here). For bugs or feature requests, use the issue tracker or contact us (see [Support](#support)). Hosting, deployment, and monitoring code is intentionally not part of this mirror.
 
@@ -34,7 +44,7 @@ Transport is streamable HTTP and authentication is OAuth against your Tallyfy ac
 
 ## What it can do
 
-131 tools across the Tallyfy domain, grouped by area:
+The tools, grouped by area:
 
 | Area | Examples |
 |------|----------|

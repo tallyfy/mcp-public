@@ -124,6 +124,12 @@ def _authenticated_org_id() -> str:
     """
     try:
         api_key, org_id = get_authenticated_credentials()
+    except ToolError:
+        # The token exchange refused the login (#1569). auth_context has
+        # already flagged the request for the 401 challenge and written the
+        # text the chat host reads as a refused login, so it passes through
+        # as it is. Nothing else in that call raises a ToolError.
+        raise
     except TallyfyError as exc:
         raise ToolError(
             f"Org memory could not identify which organization you are "

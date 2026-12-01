@@ -143,6 +143,12 @@ _STEP_REJECTED_KEYS = {
         "use add_form_field_to_step instead, which normalizes option shapes that "
         "the raw create path does not"
     ),
+    # api-v2's CreateStepRequest accepts it, but the tallyfy SDK 4.0.0 create
+    # path does not forward it (STEP_FIELDS lacks the key), so it would be lost
+    # at a 2xx. update_step forwards it (tallyfy/mcp#1850).
+    "bp_to_launch": (
+        "create the step first, then set bp_to_launch on it with update_step"
+    ),
 }
 
 
@@ -155,6 +161,9 @@ _STEP_REJECTED_KEYS = {
 # accept X": create carries 'tags' and update does not, while update carries
 # 'bp_to_launch' and the three 'ai_*' keys that the create whitelist never
 # forwards. Harmonising the two sets would silently drop a caller's value.
+# api-v2's CreateStepRequest has rules for those four too (read on
+# origin/production cb7a9b055, 2026-11-30); the tallyfy SDK 4.0.0 create path
+# is what drops them, so create refuses 'bp_to_launch' by name above.
 _STEP_UPDATE_KEYS = frozenset({
     "title", "summary", "step_type", "webhook", "max_assignable",
     "assignees", "guests", "groups",
@@ -1325,7 +1334,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
         name="update_step",
         description="""Edit an EXISTING step in place, keeping its id, automations, form fields and history. To RENAME a step, pass 'title'. Also use this to change its deadline, start date, type or instructions. Never delete_step then add_step_to_template to edit: that mints a NEW id and orphans every automation pointing at the old one.
 
-REQUIRED: 'template_id', 'step_id', and 'step_data', a dict of ONLY the fields to change. A field you omit is left alone; pass an empty list to CLEAR one. An unknown key is refused with the full list of valid ones.
+REQUIRED: 'template_id', 'step_id', and 'step_data', a dict of ONLY the fields to change. A field you omit is left alone; pass an empty list to CLEAR one.
 
 step_data keys:
   - 'title': the step name. This is the rename.
@@ -1333,8 +1342,9 @@ step_data keys:
   - 'deadline': dict {'value': int, 'unit': 'days', 'option': 'from', 'step': 'start_run'}. All four travel TOGETHER; a partial deadline is refused. 'option' is the DIRECTION and takes exactly TWO values: 'from' (shown in the UI as "after") or 'prior_to' (shown as "before"). Those two words are display labels, never values. 'step' is the ANCHOR: 'start_run' means process launch, else another step's id.
   - 'start_date': dict {'value': int, 'unit': 'days'}. INERT ON ITS OWN. Every step is born "start anytime" (is_soft_start_date defaults TRUE), which ignores start_date. To make it bite, send 'is_soft_start_date': False in the SAME call. 'value' must be 1 or more, so it cannot be cleared with 0.
   - 'step_type': 'task', 'approval', 'expiring', 'email' (draft) or 'expiring_email' (auto-sends)
-  - 'assignees': member IDs (ints), 'guests': emails, 'groups': group IDs. On an 'email' or 'expiring_email' step these ARE the email's "To" line, not merely who is responsible. See add_assignees_to_step.
-  - also: 'allow_guest_owners', 'is_soft_start_date', 'everyone_must_complete', 'can_complete_only_assignees', 'assign_run_starter', 'webhook', 'max_assignable'
+  - 'assignees': member IDs (ints), 'guests': emails, 'groups': group IDs. On an 'email' or 'expiring_email' step these ARE the email's "To" line. See add_assignees_to_step.
+  - 'bp_to_launch': {'id': template_id} starts that template as a new process when this step completes; 'tasks_within_process': True adds its steps to this process instead.
+  - also: 'allow_guest_owners', 'everyone_must_complete', 'can_complete_only_assignees', 'assign_run_starter', 'webhook', 'max_assignable'
 
 To MOVE a step use reorder_step; for questions use add_form_field_to_step.
 
