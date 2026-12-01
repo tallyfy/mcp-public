@@ -111,10 +111,11 @@ map cannot silently drift into calling a delete tool read-only.
 
 Requirements are a FROZENSET and ALL members must be satisfied
 --------------------------------------------------------------
-101 of the 103 mapped tools need exactly one scope. The set exists for the three
+Nearly every mapped tool needs exactly one scope. The set exists for the few
 that legitimately span families, where picking one would under-gate:
 
 * ``search_all`` returns tasks, processes and templates in one response.
+* ``update_template_permissions`` changes a template and reads the member list first.
 * ``tallyfy_api_read`` / ``tallyfy_api_write`` are the universal escape hatch and
   can reach ANY Tallyfy endpoint. If these were reachable on one narrow scope,
   the whole map would be decoration. They require every read (resp. every write)
@@ -281,6 +282,7 @@ TOOL_SCOPES: Dict[str, FrozenSet[str]] = {
     "get_step_dependencies": _TMPL_R,
     "get_template": _TMPL_R,
     "get_template_steps": _TMPL_R,
+    "get_template_permissions": _TMPL_R,
     "suggest_step_deadline": _TMPL_R,
     "search_for_templates": _TMPL_R,
     # Snippets are reusable text templates.
@@ -298,6 +300,10 @@ TOOL_SCOPES: Dict[str, FrozenSet[str]] = {
     "reorder_step": _TMPL_W,
     "update_step": _TMPL_W,
     "update_template": _TMPL_W,
+    # tallyfy/mcp#1848. Reads the member list before it sends, to leave out anyone who has
+    # left, so it cannot run without the users family. get_template_permissions needs that
+    # list only for names, which are best effort, so it stays with templates alone.
+    "update_template_permissions": _TMPL_W | {MCPScopes.USERS_READ},
     "tag_template": _TMPL_W,
     "untag_template": _TMPL_W,
     # Org-level tag and folder containers -- see "Judgement calls" above.

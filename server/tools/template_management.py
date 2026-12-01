@@ -33,16 +33,22 @@ from utils.fastmcp_errors import (
     tag_error_class,
 )
 from utils.fastmcp_types import (
+    AddPermissionGroupIds,
+    AddPermissionMemberIds,
     GenericDict,
     GenericList,
+    OpenToEveryone,
     OptionalBool,
     OptionalString,
     PageNumber,
     PageOffset,
+    RemovePermissionGroupIds,
+    RemovePermissionMemberIds,
     StepDescription,
     StepId,
     StepPosition,
     TemplateId,
+    TemplatePermissionType,
     TemplateTitle,
 )
 from utils.pagination import fetch_single_page
@@ -65,6 +71,23 @@ from utils.template_outline import (
     UNKNOWN_STEPS_KEY,
     outline_kickoff_suggestion,
     outline_template,
+)
+from utils.template_permissions import (
+    Names,
+    changed_result,
+    creator_unclear_refusal,
+    elsewhere_refusal,
+    held_member_ids,
+    names_refused,
+    one_change_at_a_time,
+    open_refusal,
+    plan_change,
+    refusal,
+    unchanged_result,
+    unconfirmed,
+    unconfirmed_read,
+    unread_lists,
+    view,
 )
 
 
@@ -1939,7 +1962,8 @@ first and re-sends its existing permissions ('users' and 'groups'), which the AP
 would otherwise clear on any update that omits them.
 
 To CHANGE who can access the template, pass the FULL replacement list, e.g.
-users=[20059, 20033] or groups=[]: these replace, they do not append.
+users=[20059, 20033] or groups=[]: these replace, they do not append. To add or remove one
+member or group and leave everyone else's access alone, use update_template_permissions.
 
 CORRECT usage:
   update_template(template_id="abc123...", template_data={"title": "New Template Name"})
@@ -2362,3 +2386,212 @@ result. Treat any refusal as real; act on its message rather than retrying.
                 content=serialize_dataclass(result),
                 structured_content=None
             )
+
+    @mcp.tool(
+        name="get_template_permissions",
+        description="""Read who can view, edit, launch and duplicate a template, and who can see the processes launched from it. REQUIRED: template_id (32-character hex).
+
+Returns, for each permission type (checklist_read, checklist_edit, process_launch, checklist_duplicate, process_read), whether it is open to everyone in the organization and the members and groups that hold it, by id and name, plus guest read access (guest emails and guest groups).
+
+How to read it: a type with no member and no group is open to everyone in the organization. Once a member or group holds it, it is limited to them; administrators, the template's owner and its creator do not need it, except to view or edit with dual versions turned on. Anyone who may edit or launch a template may also view it. When only groups hold a type, Tallyfy lists the template's creator as its one member; that entry may only mark the type as limited, and the answer does not tell it from a grant. process_read applies to processes launched afterwards.
+
+To change one type, use update_template_permissions.""",
+        tags=["templates", "permissions", "read"],
+        annotations=ToolAnnotations(
+            title="Get template permissions",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=True,
+        ),
+        output_schema=None
+    )
+    @track_tool_execution("get_template_permissions")
+    @handle_tallyfy_errors("get template permissions")
+    def get_template_permissions(template_id: TemplateId) -> GenericDict:
+        """
+        Read who holds each permission type on a template, by id and name.
+
+        Args:
+            template_id: Template ID (REQUIRED - 32-character hex string)
+
+        Returns:
+            Each permission type's holders, guest read access, and how to read them
+        """
+        api_key, org_id = get_authenticated_credentials()
+        with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            permissions = _read_template_permissions(sdk, org_id, template_id, changing=False)
+            try:
+                content = view(permissions, template_id, _member_and_group_names(sdk, org_id))
+            except TallyfyError as e:
+                if not names_refused(e):
+                    raise
+                logger.warning(f"Names for the permissions of template {template_id} could not be read: {e}")
+                content = view(permissions, template_id, Names(members={}, groups={}))
+                content["note"] = "Some member or group names could not be read, so only ids are shown."
+            return ToolResult(content=content, structured_content=None)
+
+    @mcp.tool(
+        name="update_template_permissions",
+        description="""Add or remove members or groups on ONE permission type of ONE template, without touching anyone else's access. REQUIRED: template_id and permission (checklist_read, checklist_edit, process_launch, checklist_duplicate or process_read), plus at least one of add_member_ids, remove_member_ids, add_group_ids, remove_group_ids. Member ids come from get_organization_users, group ids from get_groups.
+
+It reads the template's permissions, changes only the named type, sends every other type, group and guest back as they were (less anyone who has left the organization; the result names them), and reads the result back. It returns that type before and after, a summary, and notices, which must be passed on to the user. Make one call at a time on a template.
+
+Tallyfy lists a template's creator as the one member of a type held only by groups; sending that back may store a real grant, which matters only with dual versions on, and then the result says so.
+
+Open to everyone: a type that no member or group holds is open to everyone in the organization. A change that would leave a type with nobody is refused, and nothing is sent, unless you pass open_to_everyone=true after the user has confirmed it. Adding the first member or group to an open type limits it to them; administrators, the template's owner and its creator do not need it, except to view or edit with dual versions on. Anyone who may edit or launch may also view. process_read applies to processes launched afterwards.
+
+Many templates at once, such as every template in a folder: list them with get_all_templates(folder=...) and read every page. Check them with get_template_permissions; if the type is open to everyone on any of them, tell the user this run will limit it there and get a yes first. Then call this tool once per template and report each template's summary and any refusal.
+
+A Light member, or someone who cannot edit the template, is refused and nothing changes.""",
+        tags=["templates", "permissions", "write"],
+        annotations=ToolAnnotations(
+            title="Update template permissions",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=True,
+            openWorldHint=True,
+        ),
+        output_schema=None
+    )
+    @track_tool_execution("update_template_permissions")
+    @handle_tallyfy_errors("update template permissions")
+    def update_template_permissions(
+        template_id: TemplateId,
+        permission: TemplatePermissionType,
+        add_member_ids: AddPermissionMemberIds = None,
+        remove_member_ids: RemovePermissionMemberIds = None,
+        add_group_ids: AddPermissionGroupIds = None,
+        remove_group_ids: RemovePermissionGroupIds = None,
+        open_to_everyone: OpenToEveryone = False,
+    ) -> GenericDict:
+        """
+        Change one permission type on a template and leave every other list as it was.
+
+        api-v2's PUT replaces every list (ChecklistPermissionService::editPermissions),
+        so this reads the whole state, changes one type, sends the whole state, and
+        reads it back. utils/template_permissions.py holds the change and its rules.
+
+        Args:
+            template_id: Template ID (REQUIRED - 32-character hex string)
+            permission: The one permission type to change (REQUIRED)
+            add_member_ids: Member ids to give it
+            remove_member_ids: Member ids to take it from
+            add_group_ids: Group ids to give it
+            remove_group_ids: Group ids to take it from
+            open_to_everyone: True only when the user confirmed opening it to everyone
+
+        Returns:
+            Notices first when there are any, then the summary, and the type before and after
+        """
+        add_members = list(add_member_ids or [])
+        remove_members = list(remove_member_ids or [])
+        add_groups = list(add_group_ids or [])
+        remove_groups = list(remove_group_ids or [])
+        if not (add_members or remove_members or add_groups or remove_groups):
+            raise ToolError(
+                "Nothing was sent: say what to change with add_member_ids, remove_member_ids, "
+                "add_group_ids or remove_group_ids."
+            )
+        both = [i for i in add_members if i in remove_members] + [g for g in add_groups if g in remove_groups]
+        if both:
+            raise ToolError(f"Nothing was sent: {both} is both added and removed in one call. Pass each id once.")
+
+        api_key, org_id = get_authenticated_credentials()
+        with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk, \
+                one_change_at_a_time(org_id, template_id):
+            before = _read_template_permissions(sdk, org_id, template_id, changing=True)
+            names = _with_live_members(
+                sdk, org_id, _member_and_group_names(sdk, org_id), held_member_ids(before) | set(add_members))
+            unknown = [m for m in add_members if m not in names.members] + [
+                g for g in add_groups if g not in names.groups]
+            if unknown:
+                raise ToolError(
+                    f"Nothing was sent: {unknown} is not a current member or group of this "
+                    f"organization. Member ids come from get_organization_users and group ids "
+                    f"from get_groups."
+                )
+            creator_id, dual_versions = _creator_and_dual_versions(sdk, org_id, template_id)
+            change = plan_change(before, permission, add_members, remove_members, add_groups,
+                                 remove_groups, names.members, creator_id, dual_versions)
+            if change.creator_unclear:
+                raise ToolError(creator_unclear_refusal(change, template_id, names))
+            if not change.changed:
+                return ToolResult(content=unchanged_result(change, template_id, names), structured_content=None)
+            if change.opens_elsewhere:
+                raise ToolError(elsewhere_refusal(change, template_id))
+            if change.opens and not open_to_everyone:
+                raise ToolError(open_refusal(change, template_id, names))
+
+            try:
+                sdk.templates.update_template_permissions(org_id, template_id, change.payload)
+            except TallyfyError as e:
+                raise refusal(e, template_id, changing=True) or e
+            try:
+                stored = sdk.templates.get_template_permissions(org_id, template_id)
+            except TallyfyError as e:
+                raise unconfirmed_read(e, template_id) from e
+            unread = unread_lists(stored)
+            if unread:
+                raise unconfirmed(template_id, f"Tallyfy's answer left out {', '.join(unread)}.")
+            return ToolResult(
+                content=changed_result(change, stored, template_id, names),
+                structured_content=None
+            )
+
+
+def _read_template_permissions(sdk, org_id: str, template_id: str, changing: bool):
+    """A template's permissions with all twelve lists, or a ToolError a person can act on."""
+    try:
+        permissions = sdk.templates.get_template_permissions(org_id, template_id)
+    except TallyfyError as e:
+        raise refusal(e, template_id, changing) or e
+    unread = unread_lists(permissions)
+    if unread:
+        raise ToolError(
+            f"Tallyfy's answer for the permissions of template {template_id} left out "
+            f"{', '.join(unread)}, so they cannot be shown or changed safely. Nothing was changed."
+        )
+    return permissions
+
+
+def _creator_and_dual_versions(sdk, org_id: str, template_id: str) -> tuple[int, bool]:
+    """Who created the template, and whether dual versions are on, where the creator has no pass.
+
+    Not knowing either could drop or store the creator's access unseen, so nothing is sent then.
+    """
+    try:
+        template = sdk.templates.get_template(org_id, template_id=template_id)
+    except TallyfyError as e:
+        raise refusal(e, template_id, changing=True) or e
+    if template is None or template.created_by is None or template.dual_version_enabled is None:
+        raise ToolError(
+            f"Tallyfy's answer for template {template_id} did not say who created it or whether "
+            f"dual versions are on, so its permissions cannot be changed safely. Nothing was changed."
+        )
+    return template.created_by, template.dual_version_enabled
+
+
+def _with_live_members(sdk, org_id: str, names: Names, ids: set[int]) -> Names:
+    """``names`` and any of ``ids`` that only the live member list has.
+
+    api-v2 keeps users-list for 300 seconds, so someone who just joined can be missing from
+    it, and taking them for a former member would drop their access.
+    """
+    missing = ids - set(names.members)
+    found, page, pages = [], 1, 1
+    while missing and page <= pages:
+        answer = sdk.users.get_organization_users(org_id, page=page, per_page=500)
+        if answer.meta is None or answer.meta.total_pages is None:
+            raise ToolError(
+                "Tallyfy's member list did not say how many pages it has, so who has left the "
+                "organization cannot be known. Nothing was changed."
+            )
+        found += [user for user in answer.data if user.id in missing]
+        page, pages = page + 1, answer.meta.total_pages
+    return names.with_members(found)
+
+
+def _member_and_group_names(sdk, org_id: str) -> Names:
+    """Every member's and group's name, so a result can show names beside ids."""
+    return Names.from_sdk(sdk.users.get_organization_users_list(org_id).data, sdk.groups.get_groups(org_id))

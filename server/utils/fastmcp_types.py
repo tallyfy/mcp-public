@@ -582,6 +582,46 @@ GroupIdList = Annotated[Optional[List[str]], Field(
     examples=[["53a4560dc877f9b4f709f97630efbb5a", "149fca2c855069c8a7d0280fd19d9cf7"]]
 )]
 
+# Template permissions (tallyfy/mcp#1848). The five types are api-v2's
+# Checklist::permissionsList(). UpdatePermissionsRequest checks member ids with
+# org_user (current members of the organization) and group ids with org_group.
+TemplatePermissionType = Annotated[
+    Literal["checklist_read", "checklist_edit", "process_launch", "checklist_duplicate", "process_read"],
+    Field(description=(
+        "The one permission type to change: checklist_read (view the template), checklist_edit "
+        "(edit it), process_launch (launch it), checklist_duplicate (duplicate it) or "
+        "process_read (see the processes launched from it)."
+    )),
+]
+
+AddPermissionMemberIds = Annotated[Optional[List[int]], Field(
+    description="Member ids (integers) to give this permission, from get_organization_users.",
+    examples=[[12345]],
+)]
+
+RemovePermissionMemberIds = Annotated[Optional[List[int]], Field(
+    description="Member ids (integers) to take this permission from.",
+    examples=[[12345]],
+)]
+
+AddPermissionGroupIds = Annotated[Optional[List[str]], Field(
+    description="Group ids (32-character hex) to give this permission, from get_groups.",
+    examples=[["53a4560dc877f9b4f709f97630efbb5a"]],
+)]
+
+RemovePermissionGroupIds = Annotated[Optional[List[str]], Field(
+    description="Group ids (32-character hex) to take this permission from.",
+    examples=[["53a4560dc877f9b4f709f97630efbb5a"]],
+)]
+
+OpenToEveryone = Annotated[bool, Field(
+    description=(
+        "Set true only after the user confirms that this permission should be open to everyone "
+        "in the organization. Without it, a change that would leave no member or group holding "
+        "the permission is refused and nothing is sent."
+    ),
+)]
+
 # Tag-related types
 # core.tags.id is character varying(32) (db-schema.sql:5016) — a 32-char hex string,
 # NOT a "tag_<slug>". Verified live against GET /organizations/{org}/tags.
