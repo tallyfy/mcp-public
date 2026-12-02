@@ -542,6 +542,20 @@ def _serialize_template_body(template) -> Dict[str, Any]:
     return content
 
 
+# What get_all_templates adds when the list runs past one page. A page holds 20,
+# and staging org 49b796c6b1e422181141ab801bfeb8bd held about 645 templates on
+# 2026-12-02, so a model that reads page 1 as the whole list answers about the
+# wrong templates. search_for_templates matches template titles, step titles,
+# kickoff and step field labels and folder names (api-v2
+# ChecklistsRepository::searchText), so the person's own words find them.
+MANY_TEMPLATES_NOTE = (
+    "This is one page of a longer list. To find the templates the person means, "
+    "call search_for_templates with a word or two they used (it matches template "
+    "titles, step titles, field labels and folder names), or ask them which "
+    "templates they mean."
+)
+
+
 # What a whole-template read says about its size, shared by get_template and
 # assess_template_health so the two cannot describe the outline differently.
 _WHOLE_TEMPLATE_SIZE_NOTE = (
@@ -676,6 +690,29 @@ def _normalize_step_update_data(step_data: dict) -> dict:
     )
     _require_complete_step_deadline(normalized)
     return normalized
+
+
+def _refuse_a_step_that_adds_its_own_template(template_id: str, changes: dict) -> None:
+    """Raise when bp_to_launch would add this template's steps to its own process.
+
+    Completing such a step adds the template's steps again, this step among
+    them. api-v2's check (UpdateStepRequest::validateBpToLaunch) compares the
+    id with a checklist_id in the request body, which the SDK does not send, so
+    nothing on the other side refuses it. api-v2 reads tasks_within_process as a
+    boolean, so True, 1 and "1" all mean yes; ids are compared in any case.
+    """
+    launch = changes.get("bp_to_launch")
+    if not isinstance(launch, dict):
+        return
+    adds_in_place = launch.get("tasks_within_process") in (True, 1, "1")
+    if adds_in_place and str(launch.get("id") or "").lower() == template_id.lower():
+        raise ToolError(
+            "A step cannot add its own template's steps to the process it is in: "
+            "completing it would add the same steps again, this step among them. "
+            "To start this template as a new process instead, send "
+            "'tasks_within_process': False, or name another template in "
+            "bp_to_launch.id. Nothing was sent."
+        )
 
 
 def _require_complete_step_deadline(step_data: dict) -> None:
@@ -902,7 +939,7 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
 
     @mcp.tool(
         name="get_all_templates",
-        description="List templates (checklists), pinned first, then the most recently changed. Each row carries at least id, title, type, starred, is_pinned, started_processes, created_at, created_by, last_updated, last_updated_by, status, folder_id and steps_count. For a template's kickoff fields, steps or automations, call get_template or get_kickoff_fields with its id; do not rely on these rows for them. Returns 20 per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count. Optional: filter by folder name or folder ID.",
+        description="List templates (checklists), pinned first, then the most recently changed. Each row carries at least id, title, type, starred, is_pinned, started_processes, created_at, created_by, last_updated, last_updated_by, status, folder_id and steps_count. For a template's kickoff fields, steps or automations, call get_template or get_kickoff_fields with its id; do not rely on these rows for them. Returns 20 per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count. When there is more than one page, find the templates a person names with search_for_templates and their words rather than reading page 1 as the whole list. Optional: filter by folder name or folder ID.",
         tags=["templates", "blueprints", "read-only", "management"],
         annotations=ToolAnnotations(
             title="Get all templates",
@@ -961,10 +998,10 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
                 compact_fields=["guidance"],
                 **kwargs,
             )
-            return ToolResult(
-                content=query_engine.engine_or_classic("get_all_templates", engine, classic),
-                structured_content=None
-            )
+            content = query_engine.engine_or_classic("get_all_templates", engine, classic)
+            if (content.get("meta", {}).get("total_pages") or 1) > 1:
+                content["note"] = MANY_TEMPLATES_NOTE
+            return ToolResult(content=content, structured_content=None)
 
     @mcp.tool(
         name="get_step_dependencies",
@@ -1410,6 +1447,7 @@ To MOVE a step use reorder_step; for questions use add_form_field_to_step.
             )
 
         changes = _normalize_step_update_data(step_data)
+        _refuse_a_step_that_adds_its_own_template(template_id, changes)
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:

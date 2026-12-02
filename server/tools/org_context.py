@@ -95,8 +95,8 @@ _UNCONFIGURED_MESSAGE = (
 
 _EMPTY_CONTEXT_MESSAGE = (
     "No org memory exists yet for this organization. As you learn durable "
-    "facts (naming conventions, key templates, decisions), save them with "
-    "update_org_context."
+    "facts (naming conventions, key templates, decisions), offer to save "
+    "them with update_org_context."
 )
 
 

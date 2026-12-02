@@ -78,10 +78,12 @@ def fetch_single_page(
 
     # When the API used its own (smaller) per_page instead of ours, its
     # total_pages is already computed correctly for that page size — trust it.
-    # This happens on endpoints like guest tasks that ignore our per_page=20
-    # and use a fixed 10. Detecting condition: we got fewer items than we asked
-    # for but there are still more items total (i.e. the API paginated, just
-    # with a smaller page size than ours).
+    # Guest tasks once looked like such an endpoint, but they honour per_page:
+    # api-v2 GuestTasksController::index reads it through getQueryBuilderParams
+    # (default 10 only when none is sent), and the SDK sends ours (#1482).
+    # Detecting condition: we got fewer items than we asked for but there are
+    # still more items total (i.e. the API paginated, just with a smaller page
+    # size than ours).
     if page_items and len(page_items) < per_page and api_total > len(page_items):
         total_pages = (
             api_total_pages
