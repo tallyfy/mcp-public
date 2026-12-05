@@ -465,6 +465,7 @@ CONDITIONAL REQUIRED `field_data` KEYS (per field_type):
 
 ALWAYS-REQUIRED `field_data` KEYS: `field_type`, `label`, `required` (bool). Pass `required=False` for an optional field; there is NO default.
 Optional: `guidance` (help text), `position`, `field_validation`, `collect_time`, `use_wysiwyg_editor`, `default_value`, `default_value_enabled`, `prefix`, `suffix`, `settings`.
+date: collect_time=False for no time; left out, Tallyfy stores True.
 
 CORRECT usage:
   add_form_field_to_step(template_id="abc...", step_id="def...",
@@ -592,6 +593,7 @@ UPDATABLE vs IMMUTABLE PROPERTIES:
     - `position`         ordering within the step
     - `options`          (dropdown/radio/multiselect ONLY) list of {id:int, text:str}; prefer `update_dropdown_options` for cleaner semantics
     - `columns`          (table fields ONLY)
+    - `collect_time`     (date fields ONLY) True asks for a time as well as the date, False for the date only
 
   IMMUTABLE (CANNOT be changed):
     - `id`               Permanent.
@@ -1288,8 +1290,8 @@ REQUIRED: 'template_id' and 'step_id'.""",
         description="""Add a form field to a template's kickoff (prerun) form.
 
 Kickoff fields are filled out BEFORE a process starts; they collect initialization data
-(e.g. customer name, start date, priority). This is different from step form fields which
-are filled out DURING the process.
+(e.g. customer name, start date, priority). Step form fields are filled out DURING the
+process.
 
 WHAT BELONGS HERE: only what is ALWAYS needed to start and is known at submission, plus
 whatever names or routes the process. Everything else belongs on the step where that work
@@ -1311,6 +1313,7 @@ CONDITIONAL REQUIRED `field_data` KEYS:
 ALWAYS-REQUIRED `field_data` KEYS: `field_type`, `label`, `required` (bool). Pass `required=False` for an optional field; there is NO default.
 Optional: guidance, position, collect_time, use_wysiwyg_editor, field_validation,
           default_value, default_value_enabled, prefix, suffix, settings.
+date: collect_time=False for no time; left out, Tallyfy stores True.
 `position` is 1-based, as in reorder_kickoff_fields; later fields move down one.
 Below 1 goes first; past the end or absent adds it last.
 
@@ -1445,6 +1448,7 @@ UPDATABLE PROPERTIES:
   label, guidance, required (bool), position, options (dropdown/radio/multiselect),
   columns (table), collect_time, use_wysiwyg_editor, field_validation,
   default_value, default_value_enabled, prefix, suffix, settings.
+  `collect_time` (date fields ONLY) True asks for a time as well as the date, False for the date only.
 
 IMMUTABLE: id, alias - cannot be changed. `field_type` CAN be changed in place (send the new type plus any options/columns it needs); do NOT delete and recreate, which drops collected data.
 

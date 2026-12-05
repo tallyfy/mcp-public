@@ -419,14 +419,50 @@ class _CaptureCommon(_Payload):
     )
     default_value: Any = Field(default=None)
     default_value_enabled: bool = Field(default=None)
-    collect_time: bool = Field(default=None, description="date fields: also ask for a time")
     use_wysiwyg_editor: bool = Field(default=None, description="textarea: rich text")
     prefix: str = Field(default=None, description="Shown before the input")
     suffix: str = Field(default=None, description="Shown after the input")
     settings: Dict[str, Any] = Field(default=None, description="Field-type specific settings")
 
 
-class StepFormFieldCreateData(_CaptureCommon):
+_COLLECT_TIME_MEANING = (
+    "date fields: True asks for a time as well as the date, False for the date only. "
+)
+_NEW_FIELD_COLLECT_TIME = _COLLECT_TIME_MEANING + "Left out, Tallyfy stores True"
+
+
+class _NewCapture(_CaptureCommon):
+    """Keys of a new step or kick-off field.
+
+    Left out, api-v2 stores ``collect_time`` true (tallyfy/mcp#1838, read back on
+    staging 2026-12-04).
+    """
+
+    collect_time: bool = Field(default=None, description=_NEW_FIELD_COLLECT_TIME)
+
+
+class _CaptureChange(_CaptureCommon):
+    """Keys of an update to a step or kick-off field.
+
+    Left out, ``collect_time`` keeps its stored value (tallyfy/mcp#1838). On a step
+    field that is api-v2's doing: ``StepService::editCapture`` fills only the keys
+    sent, and ``update_form_field`` sends ``collect_time`` only when the caller
+    does. On the kick-off form ``update_kickoff_field`` reads the stored field and
+    merges the change in. A field of another type holds a stored value too, which
+    depends on the editor or API call that made it, so changing ``field_type`` to
+    date keeps that value unless the update sends one.
+    """
+
+    collect_time: bool = Field(
+        default=None,
+        description=(
+            _COLLECT_TIME_MEANING + "Left out, the field keeps its stored value; send it "
+            "when changing field_type to date"
+        ),
+    )
+
+
+class StepFormFieldCreateData(_NewCapture):
     """`add_form_field_to_step.field_data`.
 
     `field_type`, `label` and `required` are required: api-v2's
@@ -446,10 +482,21 @@ class StepFormFieldCreateData(_CaptureCommon):
     required: bool = Field(
         description="Mandatory or not. Pass False explicitly; there is NO default"
     )
+    # api-v2's StepService::addCapture answers with the field it built, before the
+    # column default is read back, so its reply sends collect_time null when it was
+    # left out, and serialize_dataclass drops the null from this tool's reply (read
+    # on staging 2026-12-04, tallyfy/mcp#1838).
+    collect_time: bool = Field(
+        default=None,
+        description=(
+            _NEW_FIELD_COLLECT_TIME + ", and the reply then leaves the key out; read "
+            "the field back to see it"
+        ),
+    )
     list: Any = Field(default=None, description="Reserved; accepted by the SDK builder")
 
 
-class StepFormFieldUpdateData(_CaptureCommon):
+class StepFormFieldUpdateData(_CaptureChange):
     """`update_form_field.field_data`: only the properties to change.
 
     Nothing is required. api-v2 needs `label`, `field_type` and `required` on
@@ -468,7 +515,7 @@ class StepFormFieldUpdateData(_CaptureCommon):
     list: Any = Field(default=None, description="Reserved; accepted by the SDK builder")
 
 
-class KickoffFieldCreateData(_CaptureCommon):
+class KickoffFieldCreateData(_NewCapture):
     """`add_kickoff_field.field_data`. Filled in BEFORE a process starts."""
 
     field_type: str = Field(
@@ -491,7 +538,7 @@ class KickoffFieldCreateData(_CaptureCommon):
     )
 
 
-class KickoffFieldUpdateData(_CaptureCommon):
+class KickoffFieldUpdateData(_CaptureChange):
     """`update_kickoff_field.field_data`: only the properties to change.
 
     The tool reads the stored field and merges your keys in. `id` and `alias`
