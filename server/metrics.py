@@ -199,11 +199,18 @@ jwt_validation_total = Counter(
 # before signature checking, `failed` when the signature or key does not check
 # out (and for every token when no verification key is configured), and
 # `invalid_token` when the audience check refuses a verified token.
-JWT_VALIDATION_STATUSES = ('success', 'expired', 'failed', 'invalid_token')
+#
+# `rate_limited` is recorded by middleware/rate_limit.py instead, for a request
+# it refused because of earlier failed authentications (tallyfy/mcp#1894). A
+# refused request never reaches the verifier, so it is counted only here, once.
+# It is counted so HighAuthFailureRate sees every flood the limiter is
+# refusing, including one of tokens with a past expiry, which that alert
+# otherwise leaves out.
+JWT_VALIDATION_STATUSES = ('success', 'expired', 'failed', 'invalid_token', 'rate_limited')
 
 # Published at 0 from import (tallyfy/mcp#1596). HighAuthFailureRate in
-# monitoring/prometheus/alerts.yml reads increase() over `failed` and
-# `invalid_token`. A labelled counter has no series until its first .labels()
+# monitoring/prometheus/alerts.yml reads increase() over `failed`,
+# `invalid_token` and `rate_limited`. A labelled counter has no series until its first .labels()
 # call, so without this the first failure after a restart made the series
 # appear already at 1, which increase() reads as no increase, and
 # `invalid_token` had no series at all on 2026-10-14. Same reasoning as

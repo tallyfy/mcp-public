@@ -228,6 +228,8 @@ pyyaml==6.0.3
     # via
     #   fastmcp-slim
     #   jsonschema-path
+redis==7.4.0
+    # via -r requirements.txt
 referencing==0.37.0
     # via
     #   jsonschema

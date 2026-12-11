@@ -167,14 +167,38 @@ _JSON_ONLY_ACCEPT = "application/json"
 # Cap on how much upstream prose is echoed back in error_description.
 _MAX_DESCRIPTION_CHARS = 500
 
+# An organization's AI turned off (#1896, tallyfy/api-v2#12984). api-v2 refuses a
+# token request with this code while an administrator has paused AI, and keeps the
+# refresh token so the connector works again once AI is back on.
+_AI_PAUSED_CODE = "ai_paused"
+# The owner's sentence that is true for everyone (decision 900), used only if a
+# paused refusal ever arrives without its own sentence.
+_AI_PAUSED_FALLBACK = "An administrator has turned off AI for your organization."
+# A person lifts a pause in Settings, so a retry is worth minutes, not seconds.
+_AI_PAUSED_RETRY_AFTER_SECONDS = 300
+# Support's switch (use_generative_ai off). api-v2 builds this code from the
+# sentence and cuts it to 25 characters, so either one names the refusal.
+_AI_SUPPORT_OFF_MESSAGE = "AI is not enabled for this organization."
+_AI_SUPPORT_OFF_CODE = "AI_IS_NOT_ENABLED_FOR_THI"
 
-def _oauth_error_response(error: str, description: str, status_code: int) -> JSONResponse:
+
+def _oauth_error_response(
+    error: str,
+    description: str,
+    status_code: int,
+    *,
+    code: str = "",
+    retry_after: int = 0,
+) -> JSONResponse:
     """Build an RFC 6749 section 5.2 error response.
 
     Args:
         error: An OAuth error CODE (a string such as ``invalid_grant``).
         description: Human-readable detail. Empty string omits the key.
         status_code: HTTP status to answer with.
+        code: Tallyfy's own code for the refusal, kept beside the OAuth one so a
+            client can tell the reason apart. Empty string omits the key.
+        retry_after: Seconds for a ``Retry-After`` header. Zero omits it.
 
     Returns:
         A JSONResponse carrying ``application/json`` and the no-store headers.
@@ -182,7 +206,12 @@ def _oauth_error_response(error: str, description: str, status_code: int) -> JSO
     body: Dict[str, Any] = {"error": error}
     if description:
         body["error_description"] = description[:_MAX_DESCRIPTION_CHARS]
-    return JSONResponse(body, status_code=status_code, headers=dict(_NO_STORE_HEADERS))
+    if code:
+        body["code"] = code
+    headers = dict(_NO_STORE_HEADERS)
+    if retry_after:
+        headers["Retry-After"] = str(retry_after)
+    return JSONResponse(body, status_code=status_code, headers=headers)
 
 
 def _decode_json_object(content: bytes) -> Optional[Dict[str, Any]]:
@@ -219,6 +248,22 @@ def _upstream_description(payload: Optional[Dict[str, Any]], fallback: str) -> s
             if isinstance(value, str) and value:
                 return value
     return fallback
+
+
+def _upstream_code(payload: Optional[Dict[str, Any]]) -> str:
+    """Tallyfy's own ``code`` in an upstream error body, or an empty string."""
+    code = payload.get("code") if payload else None
+    return code if isinstance(code, str) else ""
+
+
+def _is_support_ai_off(payload: Optional[Dict[str, Any]]) -> bool:
+    """True when api-v2 refused because support turned AI off for the organization."""
+    if not payload:
+        return False
+    message = payload.get("message")
+    return _upstream_code(payload) == _AI_SUPPORT_OFF_CODE or (
+        isinstance(message, str) and message.strip() == _AI_SUPPORT_OFF_MESSAGE
+    )
 
 
 def _names_field(payload: Optional[Dict[str, Any]], field: str) -> bool:
@@ -327,7 +372,10 @@ def _normalize_token_error(status_code: int, content: bytes, grant_type: str) ->
     status  upstream shape                                      answer
     ======  ==================================================  ===============
     3xx     HTML redirect to the login page                     502 server_error
-    401/403 anything not already OAuth-shaped                   401 invalid_client
+    4xx     ``code`` is ``ai_paused`` (an administrator paused  503 temporarily_unavailable
+            AI for the organization)
+    401/403 support turned AI off for the organization          400 invalid_grant
+    401/403 anything else not already OAuth-shaped              401 invalid_client
     422     Laravel validation, ``errors.grant_type`` present   400 unsupported_grant_type
     422     any other Laravel validation failure                400 invalid_request
     4xx     anything else                                       same invalid_request
@@ -337,6 +385,16 @@ def _normalize_token_error(status_code: int, content: bytes, grant_type: str) ->
     A body that is already an RFC 6749 error object is passed through unchanged
     apart from the headers, because rewriting a compliant upstream code would
     lose information the authorization server took care to send.
+
+    The two AI rows keep api-v2's sentence and its ``code`` (#1896). api-v2 keeps
+    the refresh token through a pause, and temporarily_unavailable is the one
+    answer the MCP TypeScript SDK keeps its tokens on without a new sign-in: it
+    drops them on invalid_client, unauthorized_client and invalid_grant, and asks
+    the person to sign in again on server_error. The 503 is the status OAuth 2.1
+    implies for a temporary refusal from an endpoint that answers directly.
+    Support's switch is the opposite case: api-v2 revokes that refresh token
+    before it answers, so invalid_grant, which Claude's connector docs ask for
+    when a refresh token is no longer valid.
     """
     payload = _decode_json_object(content)
 
@@ -356,6 +414,23 @@ def _normalize_token_error(status_code: int, content: bytes, grant_type: str) ->
             "The authorization server answered the token request with an HTTP "
             f"{status_code} redirect, which is not a valid token endpoint response.",
             502,
+        )
+
+    if status_code < 500 and _upstream_code(payload) == _AI_PAUSED_CODE:
+        return _oauth_error_response(
+            "temporarily_unavailable",
+            _upstream_description(payload, _AI_PAUSED_FALLBACK),
+            503,
+            code=_AI_PAUSED_CODE,
+            retry_after=_AI_PAUSED_RETRY_AFTER_SECONDS,
+        )
+
+    if status_code in (401, 403) and _is_support_ai_off(payload):
+        return _oauth_error_response(
+            "invalid_grant",
+            _upstream_description(payload, _AI_SUPPORT_OFF_MESSAGE),
+            400,
+            code=_upstream_code(payload),
         )
 
     if status_code in (401, 403):

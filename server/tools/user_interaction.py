@@ -19,14 +19,41 @@ answer that no person had given.
 The ``__structured_question__`` / ``__structured_interaction__`` keys these
 results used to carry were removed in #1241: nothing in the host or the client
 read them.
+
+  send_to_support     -> status preview, then sent    (tallyfy/mcp#1886)
+
+``send_to_support`` is the one tool here that acts: it passes the user's
+question to Tallyfy support, in two calls, so nothing is sent before the user
+has seen the exact text and said yes. Its parts that need no MCP framework are
+in ``utils/support_handoff.py``. Each send it tries is one ``mcp_support_send``
+event in the logging stack (``durable_event_log``).
 """
 
+import logging
+import time
 from typing import Any, Dict, List
 
+from fastmcp.server.dependencies import get_http_headers
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
+from durable_event_log import (
+    EVENT_SUPPORT_SEND,
+    TRANSPORT_DIRECT,
+    TRANSPORT_OAUTH,
+    emit_from_any_thread,
+)
 from metrics import track_tool_execution
+from utils import support_handoff
+from utils.auth_context import (
+    TALLYFY_API_BASE_URL,
+    get_authenticated_credentials,
+    get_mcp_scopes,
+)
+from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.sdk_client import TallyfySDK
+
+logger = logging.getLogger(__name__)
 
 #: Sent with every result of the three tools. An MCP client that does not draw
 #: forms would otherwise read the result as the person's answer (#1241).
@@ -37,6 +64,12 @@ AWAITING_REPLY_NOTE = (
     "on the question until it does, and make sure your reply tells the user "
     "what you are asking."
 )
+
+
+def _support_result(status: str, **fields: Any) -> ToolResult:
+    """One answer of send_to_support: its status and the fields that are set."""
+    content = {"status": status, **{key: value for key, value in fields.items() if value is not None}}
+    return ToolResult(content=content, structured_content=None)
 
 
 def register_user_interaction_tools(mcp):
@@ -287,3 +320,103 @@ def register_user_interaction_tools(mcp):
             },
             structured_content=None,
         )
+
+    @mcp.tool(
+        name="send_to_support",
+        description=(
+            "Pass the user's question to a person at Tallyfy support, who replies to them by email. "
+            "Offer it only when the user asks for a person or for support, when the request needs "
+            "something you cannot do (billing, plan, account or data recovery), or after two failed "
+            "tries. Never for a question you can answer from the docs or the tools.\n\n"
+            "TWO CALLS. First call it with `summary` only: plain text for a support person saying "
+            "what the user wanted, what was tried, what is still wrong, any error text, and links to "
+            "the Tallyfy objects involved. Never a password, key or card number. It sends nothing and "
+            "returns the exact text and a `confirmation_id`. Show the user that text and ask for a yes "
+            "(in our chat with ask_user_to_confirm). Only after their yes, call it again with the same "
+            "`summary` and that `confirmation_id`; that call sends. The server adds the user's email, "
+            "organization and user id itself."
+        ),
+        tags=["interaction", "support", "escalation"],
+        annotations=ToolAnnotations(
+            title="Send a question to Tallyfy support",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+        output_schema=None,
+    )
+    @track_tool_execution("send_to_support")
+    @handle_tallyfy_errors("send a question to Tallyfy support")
+    def send_to_support(summary: str, confirmation_id: str = "") -> Dict[str, Any]:
+        """Preview, then send, a plain text summary to Tallyfy support (tallyfy/mcp#1886).
+
+        Args:
+            summary: Plain text for a support person, at most 4000 characters.
+            confirmation_id: Empty on the first call. On the second call, the id the
+                preview returned, after the user said yes to that exact text.
+
+        Returns:
+            ``status`` ``preview`` with ``text`` and ``confirmation_id``; ``sent``;
+            ``refused`` with ``message``; or ``not_sent`` with ``message`` naming
+            support@tallyfy.com and holding the text.
+        """
+        problem = support_handoff.summary_problem(summary)
+        if problem:
+            return _support_result("refused", message=problem)
+        if not support_handoff.sender_ready():
+            # While this server cannot send, say so at once, so the person is
+            # never asked for a yes to a send that cannot happen.
+            return _support_result("not_sent", message=support_handoff.not_sent_message(summary, maybe=False))
+        api_key, org_id = get_authenticated_credentials()
+        with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            me = sdk.users.get_current_user_info(org_id)
+        email = str(getattr(me, "email", "") or "").strip()
+        user_id = str(getattr(me, "id", "") or "").strip()
+        if not email or not user_id:
+            return _support_result("refused", message=support_handoff.not_sent_message(summary, maybe=False))
+        person = f"{org_id}:{user_id}"
+        now = time.time()
+        desk = support_handoff.DESK
+        if not confirmation_id:
+            limit = desk.limit_problem(person, summary, now)
+            if limit:
+                return _support_result("refused", message=limit)
+            return _support_result(
+                "preview", text=summary.strip(), reply_to=email,
+                confirmation_id=desk.preview(person, summary, now),
+                expires_in_seconds=support_handoff.CONFIRM_SECONDS,
+                note=("Nothing was sent. Show the user this text and who support will reply to, and ask "
+                      "for a yes. Send only after the yes, with the same summary and this confirmation_id."),
+            )
+        mismatch = desk.take(person, summary, confirmation_id, now)
+        if mismatch:
+            return _support_result("refused", message=mismatch)
+        name = " ".join(str(getattr(me, part, "") or "").strip() for part in ("first_name", "last_name")).strip()
+        surface = support_handoff.surface_of(get_mcp_scopes())
+        client = support_handoff.clean_client(get_http_headers().get("x-client-type"))
+        payload = support_handoff.ticket_payload(
+            summary, email=email, name=name, org_id=org_id, user_id=user_id, surface=surface, client=client)
+        limit = desk.reserve(person, summary, now)
+        if limit:
+            return _support_result("refused", message=limit)
+        # Until the post answers, the ticket may have been filed: an error here
+        # keeps the reserved send, so a retry cannot file a second ticket.
+        went = True
+        try:
+            result = support_handoff.send_ticket(payload)
+            went = result.sent or result.maybe_sent
+        finally:
+            desk.finish(person, summary, now, sent=went)
+        emit_from_any_thread(
+            EVENT_SUPPORT_SEND, org_id=org_id, user_id=user_id, tool_name="send_to_support",
+            client_type=client or None,
+            transport=TRANSPORT_OAUTH if surface == support_handoff.SURFACE_EXTERNAL else TRANSPORT_DIRECT,
+            outcome="sent" if result.sent else ("maybe_sent" if result.maybe_sent else "not_sent"),
+            error_message=result.why or None,
+        )
+        if result.sent:
+            return _support_result("sent", ticket=result.ticket, reply_to=email,
+                                   message=f"Sent. A person at Tallyfy support will reply to {email}.")
+        logger.warning("send_to_support did not send | org=%s | user=%s | why=%s", org_id, user_id, result.why)
+        return _support_result("not_sent", message=support_handoff.not_sent_message(summary, result.maybe_sent))

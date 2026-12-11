@@ -193,6 +193,63 @@ RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "100"))
 # Rate limit window duration (seconds)
 RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
 
+# Failed authentications (tallyfy/mcp#1894). A request whose bearer token the
+# verifier refuses is counted against its caller address and against the whole
+# server, in windows of AUTH_FAILURE_WINDOW_SECONDS. Detail and the reasons:
+# utils/auth_failure_limit.py.
+#
+# The numbers come from the durable record, 2026-10-15 to 2026-12-09, counting
+# only failures that carried a credential. On production and on staging the
+# whole server never had more than 6 in a minute, 12 in an hour or 40 in a day,
+# and one named user never more than 5 in a minute or 10 in an hour. So one
+# address reaching 30 in five minutes, or the server reaching 100, is far
+# outside real use.
+AUTH_FAILURE_WINDOW_SECONDS = int(os.getenv("AUTH_FAILURE_WINDOW_SECONDS", "300"))
+AUTH_FAILURE_MAX_PER_IP = int(os.getenv("AUTH_FAILURE_MAX_PER_IP", "30"))
+AUTH_FAILURE_MAX_GLOBAL = int(os.getenv("AUTH_FAILURE_MAX_GLOBAL", "100"))
+# An address that authenticated successfully in the last week is "proven": many
+# people can share it (an office, an AI client's servers), so all three of its
+# limits (its own failures, the whole server's, its requests in flight) are
+# this many times higher. The mark is written to the shared store again at most
+# once an hour.
+AUTH_PROVEN_SECONDS = 7 * 86400
+AUTH_PROVEN_REFRESH_SECONDS = 3600
+AUTH_PROVEN_FACTOR = 10
+# Bearer requests one address may have in flight, sent and not yet answered
+# (proven addresses: times AUTH_PROVEN_FACTOR). Past it a request is checked
+# like one over a failure limit: a valid token goes through, an expired one
+# gets the limiter's 401 and any other gets 429. So one address cannot send bad
+# tokens in parallel that all reach the verifier before the first failure is
+# counted. A request in flight is not a failure and is never counted as one.
+AUTH_IN_FLIGHT_MAX_PER_IP = 30
+# Refusals filed to the durable record per window. The rest are only counted.
+AUTH_REFUSAL_ROWS_PER_WINDOW = 60
+# Worker threads for the limiter's calls to the shared store, its own pool so a
+# slow Redis does not wait behind tool calls in anyio's shared one.
+AUTH_STORE_THREADS = 8
+
+# The shared store (utils/shared_store.py): Redis with process memory as the
+# fallback. A Redis call waits at most SHARED_STORE_SOCKET_TIMEOUT_SECONDS;
+# after an error the store uses memory for SHARED_STORE_RETRY_SECONDS; memory
+# holds at most SHARED_STORE_MEMORY_MAX_KEYS keys.
+SHARED_STORE_SOCKET_TIMEOUT_SECONDS = 0.25
+SHARED_STORE_RETRY_SECONDS = 30.0
+SHARED_STORE_MEMORY_MAX_KEYS = 50_000
+
+# The longest route or user agent kept on a durable record of a failure
+# (utils/client_ip.py caller_details).
+CALLER_TEXT_MAX_CHARS = 200
+
+# send_to_support, every person together, per UTC day (tallyfy/mcp#1894). The
+# per-person limits do nothing against many accounts, and each send reaches a
+# person at Tallyfy. The durable record held one send ever on 2026-12-10, so 30
+# is far above use. utils/support_handoff.py reads it.
+SUPPORT_SENDS_PER_DAY_ALL = int(os.getenv("SUPPORT_SENDS_PER_DAY_ALL", "30"))
+# How long one person's send_to_support is held while its ticket is posted.
+# Longer than the 15 second post can take, so the hold ends with the send, and
+# short enough that a hold a crash left behind clears itself.
+SUPPORT_SEND_HOLD_SECONDS = 60
+
 # ============================================================================
 # Pagination & Result Sizing
 # ============================================================================

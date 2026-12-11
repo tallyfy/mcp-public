@@ -175,6 +175,13 @@ AUDIENCE_CLASSES = (
     "unclassified",         # a shape nobody anticipated - see below
 )
 
+# The classes verify_token's accept block takes while ENFORCE_JWT_AUDIENCE is on.
+ACCEPTED_CLASSES = ("resource_url", "legacy_mcp_host", "first_party_client")
+
+#: What ``TallyfyAuthProvider.signed_state`` answers for a token Tallyfy's key signed.
+SIGNED_VALID = "valid"
+SIGNED_EXPIRED = "expired"
+
 # api-v2's VaultSessionService signs this with the SAME key and the SAME kid as
 # every other Tallyfy token, so a Vault session token verifies cryptographically
 # here and reaches the accept block. It is a real population, not a curiosity,
@@ -425,6 +432,13 @@ class TallyfyAuthProvider(JWTVerifier):
                 or claims.get("sub")
                 or "unknown"
             )
+            # `claims` come from a decode that checked no signature, so `exp`
+            # can be text or a list, and comparing it would raise TypeError and
+            # answer 500 (tallyfy/mcp#1894). Only a number is a time.
+            if exp is not None and not isinstance(exp, (int, float)):
+                logger.info("Bearer token rejected: exp is not a number | client=%s", client_id)
+                record_jwt_validation('failed')
+                return None
             if exp and exp < time.time():
                 logger.info(
                     "Bearer token rejected: expired | client=%s | expired_at=%s",
@@ -515,6 +529,37 @@ class TallyfyAuthProvider(JWTVerifier):
         return access_token
 
 
+    async def signed_state(self, token: str) -> Optional[str]:
+        """Whether Tallyfy's key signed this token, and whether the verifier will take it.
+
+        For the failed-token limiter (middleware/rate_limit.py, tallyfy/mcp#1894),
+        which asks before it refuses a request:
+
+        * ``SIGNED_VALID``: signed, not expired, and, while ENFORCE_JWT_AUDIENCE
+          is on, issued for this server. It goes through. ``nbf`` is not
+          checked, because ``verify_token`` never checks it: a token it would
+          serve must not read as unsigned here.
+        * ``SIGNED_EXPIRED``: signed and past its expiry. The limiter answers it
+          with a 401 of its own, so its client renews, and it goes no further.
+        * None for anything else.
+
+        This records no metric, so a token is counted once, by ``verify_token``.
+        It never raises.
+        """
+        try:
+            key = await self._get_verification_key(token)
+            claims = jwt.decode(token, key, algorithms=[self.algorithm], options={
+                "verify_aud": False, "verify_iss": False, "verify_iat": False, "verify_nbf": False,
+            })
+        except jwt.ExpiredSignatureError:  # PyJWT checks the signature before the expiry.
+            return SIGNED_EXPIRED
+        except Exception:  # Any token that cannot be checked is not signed, for this purpose.
+            return None
+        if ENFORCE_AUDIENCE == "true" and classify_audience(claims, self.accepted_resources) not in ACCEPTED_CLASSES:
+            return None
+        return SIGNED_VALID
+
+
 class NoVerificationKeyVerifier(TokenVerifier):
     """Fail-closed verifier used when no RS256 verification key can be resolved.
 
@@ -548,6 +593,10 @@ class NoVerificationKeyVerifier(TokenVerifier):
             )
             self._warned = True
         record_jwt_validation('failed')
+        return None
+
+    async def signed_state(self, token: str) -> Optional[str]:
+        """No key, so no token is signed. See ``TallyfyAuthProvider.signed_state``."""
         return None
 
 
@@ -594,7 +643,7 @@ def build_auth_provider(
     expected_issuer: Optional[str] = None,
     jwks_uri: Optional[str] = None,
     jwks_base: Optional[str] = None,
-) -> TokenVerifier:
+) -> Union[TallyfyAuthProvider, NoVerificationKeyVerifier]:
     """Build the server's token verifier from whatever key material is available.
 
     Resolution order, most explicit first:

@@ -28,6 +28,27 @@ Successful tool calls are NOT shipped. Prometheus already counts them
 incident question. "Log the useful thing, not everything" is a volume bound as
 well as a design preference: this table is shared with the whole estate.
 
+One success is the exception, added 2026-12-09 for tallyfy/mcp#1886:
+
+* ``mcp_support_send``      one try to pass a person's question to Tallyfy
+  support, with ``details.outcome`` ``sent``, ``maybe_sent`` or ``not_sent``.
+  ``details.transport`` says where it came from (``oauth`` for an AI client
+  connected through the connector, ``direct`` for Tallyfy's own chat), so sends
+  can be counted by surface. Its volume is bounded by the tool's own limits:
+  three sends a day per person. It goes through :func:`emit_from_any_thread`,
+  because the tool is sync and runs in a worker thread.
+
+Added 2026-12-10 for tallyfy/mcp#1894:
+
+* ``mcp_rate_limited``      a request the rate limiter refused, with
+  ``details.outcome`` naming the limit. ``status_code`` is 429, or 401 for a
+  signed token that had expired, which the limiter answers on the MCP
+  transport with a challenge. Only an address's first refusal in a
+  window is filed, and at most 60 a window, so a flood cannot fill the record.
+* Every failure event filed for a request now names its caller in ``details``:
+  ``route``, ``ip``, ``country`` and ``user_agent``, built by
+  ``utils.client_ip.caller_details``.
+
 Nothing that could be a secret is ever shipped
 ----------------------------------------------
 Never sent, at any log level, ever: the ``Authorization`` header, any token, the
@@ -118,13 +139,17 @@ that can go missing silently is not a record.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import logging
 import os
 import re
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Deque, Dict, Optional
+from typing import Any, Deque, Dict, Mapping, Optional
+
+import anyio
+import anyio.from_thread
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +162,8 @@ logger = logging.getLogger(__name__)
 # /batch sibling for the system route (tallyfy/logging cmd/ingest/main.go
 # registers /api/v1/ingest, /ingest/batch, /ingest/email and /ingest/system -
 # system takes exactly one event per POST), so this ships one event per POST.
-# That is affordable only because it ships failures alone.
+# That is affordable only because it ships failures alone, plus support sends,
+# which the tool caps at three a day per person (tallyfy/mcp#1886).
 DEFAULT_INGEST_URL = "https://logs-queue.tallyfy.com/api/v1/ingest/system"
 
 # system_events.log_type. Mirrors vault's, so one predicate selects this
@@ -147,6 +173,13 @@ LOG_TYPE = "mcp"
 EVENT_TOOL_ERROR = "mcp_tool_error"
 EVENT_AUTH_FAILURE = "mcp_auth_failure"
 EVENT_UPSTREAM_REJECTED = "mcp_upstream_rejected"
+EVENT_SUPPORT_SEND = "mcp_support_send"
+# A request the rate limiter refused (tallyfy/mcp#1894): 429, or 401 for a signed token
+# that had expired. ``outcome`` names the limit.
+EVENT_RATE_LIMITED = "mcp_rate_limited"
+
+#: Who sent a failed request: the keys of ``utils.client_ip.caller_details``.
+CALLER_FIELDS = ("route", "ip", "country", "user_agent")
 
 # system_events.category, one per event type. Defined ABOVE the class that reads
 # it: a module-level name defined below its only reader resolves fine on import
@@ -156,6 +189,8 @@ _CATEGORY_BY_EVENT = {
     EVENT_TOOL_ERROR: "tool",
     EVENT_AUTH_FAILURE: "auth",
     EVENT_UPSTREAM_REJECTED: "transport",
+    EVENT_SUPPORT_SEND: "support",
+    EVENT_RATE_LIMITED: "transport",
 }
 
 #: Every event name this module can emit. Derived from the category map rather
@@ -426,8 +461,10 @@ class ServerEventLog:
         org_id_source: Optional[str] = None,
         transport: Optional[str] = None,
         synthetic: bool = False,
+        outcome: Optional[str] = None,
+        caller: Optional[Mapping[str, str]] = None,
     ) -> None:
-        """Queue one failure event. Sync, non-blocking, never raises.
+        """Queue one event. Sync, non-blocking, never raises.
 
         ``org_id`` is the organization the request RESOLVED. ``claimed_org_id``
         is the organization the caller NAMED. On ``mcp_auth_failure`` the two
@@ -459,6 +496,8 @@ class ServerEventLog:
                 org_id_source=org_id_source,
                 transport=transport,
                 synthetic=synthetic,
+                outcome=outcome,
+                caller=caller,
             )
             self._append(payload)
             self._ensure_worker()
@@ -482,6 +521,8 @@ class ServerEventLog:
         org_id_source: Optional[str] = None,
         transport: Optional[str] = None,
         synthetic: bool = False,
+        outcome: Optional[str] = None,
+        caller: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         org = _clean_org(org_id)
         # The claim defaults to whatever the request resolved: on every event
@@ -521,7 +562,14 @@ class ServerEventLog:
             # see session_ref().
             "session_ref": session_ref(session_id) or None,
             "error_message": redact(error_message) or None,
+            # What became of a support send (tallyfy/mcp#1886), or which limit
+            # refused a request (tallyfy/mcp#1894); None on every other event.
+            "outcome": outcome or None,
         }
+        # Who sent the request (tallyfy/mcp#1894). The caller picks the path and
+        # the user agent, so both pass through redact() like any other free text.
+        for name in CALLER_FIELDS:
+            details[name] = redact((caller or {}).get(name)) or None
         if synthetic:
             details["synthetic"] = True
         return {
@@ -691,6 +739,25 @@ def get_event_log() -> ServerEventLog:
     return _instance
 
 
+def emit_from_any_thread(event: str, **fields: Any) -> None:
+    """:meth:`ServerEventLog.emit` for a caller that may run in a worker thread.
+
+    FastMCP runs a sync tool in anyio's worker thread. That thread has no running
+    loop, so ``emit`` there can only queue: the worker that posts would start at
+    the next failure on the loop, or never if the container is replaced first.
+    This hands the call to the loop the thread came from, and anywhere else (on
+    the loop itself, or in a plain test) calls ``emit`` directly. Never raises.
+    """
+    log = get_event_log()
+    try:
+        anyio.from_thread.run_sync(functools.partial(log.emit, event, **fields))
+    except RuntimeError:
+        # Not an anyio worker thread: the loop thread itself, or no loop at all.
+        log.emit(event, **fields)
+    except Exception as exc:  # never let telemetry break a request
+        logger.debug("event_log: emit_from_any_thread failed (%s)", type(exc).__name__)
+
+
 __all__ = [
     "ServerEventLog",
     "get_event_log",
@@ -701,6 +768,10 @@ __all__ = [
     "EVENT_TOOL_ERROR",
     "EVENT_AUTH_FAILURE",
     "EVENT_UPSTREAM_REJECTED",
+    "EVENT_SUPPORT_SEND",
+    "EVENT_RATE_LIMITED",
+    "CALLER_FIELDS",
+    "emit_from_any_thread",
     "DEFAULT_INGEST_URL",
     "TRANSPORT_OAUTH",
     "TRANSPORT_DIRECT",

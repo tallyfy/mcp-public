@@ -58,6 +58,12 @@ opentelemetry-sdk==1.45.2
 opentelemetry-exporter-otlp-proto-grpc==1.45.2
 opentelemetry-semantic-conventions==0.66b2
 
+# Redis client for utils/shared_store.py (tallyfy/mcp#1894): the counts behind
+# the failed-authentication limiter and the send_to_support limits. The same
+# pin as the chat host, whose Redis it uses. The server runs without Redis:
+# with REDIS_URL unset, or Redis down, the store keeps to process memory.
+redis==7.4.0
+
 # Org memory store on Cloudflare R2 via the S3-compatible API (#1036).
 # Lazily imported; the server runs fine without R2 configured.
 boto3==1.39.4

@@ -50,6 +50,7 @@ from durable_event_log import (
     get_event_log,
     safe_org_label,
 )
+from utils.client_ip import caller_details, printable_caller_text
 from utils.org_id_middleware import ORG_ID_HEADERS, get_jwt_claims, get_org_id
 
 # The org_id header spellings OrgIdMiddleware accepts, as lowercase str (it
@@ -101,6 +102,12 @@ MCP_TRANSPORT_PATHS = ("/", "/mcp", "/mcp/")
 #: route that actually ran, never on the shape of the path.
 UNROUTED_SCOPE_KEY = "tallyfy.unrouted"
 
+#: Set on the ASGI scope by RateLimitMiddleware when it takes a bearer off a
+#: request outside the MCP transport (tallyfy/mcp#1894). That middleware runs
+#: before this one, so no header is left here to read. The value is the scheme
+#: word as the caller sent it, never the token.
+BEARER_DROPPED_SCOPE_KEY = "tallyfy.bearer_dropped"
+
 SKIP_NO_CREDENTIAL = "no_credential"
 SKIP_NO_ROUTE = "no_route"
 
@@ -133,6 +140,26 @@ _COUNTED_MCP_METHODS = frozenset({
 def mark_unrouted(scope) -> None:
     """Record on the ASGI scope that no route matched this request."""
     scope[UNROUTED_SCOPE_KEY] = True
+
+
+def mark_bearer_dropped(scope, scheme: str) -> None:
+    """Record on the ASGI scope that a bearer was taken off this request."""
+    scope[BEARER_DROPPED_SCOPE_KEY] = scheme
+
+
+def presented_authorization(request) -> str:
+    """The Authorization header the caller presented, as far as this log needs it.
+
+    Off the MCP transport RateLimitMiddleware takes a bearer off before this
+    layer runs, and leaves its scheme word on the scope. That word is read
+    first, even when a Basic header is left, so the request is still logged and
+    filed as one that presented a bearer (lead's reviews of #1899, rounds 8
+    and 9). One thing differs from before: no layer checks that token now, so a
+    valid one no longer gives the row a verified organization
+    (``verified_token``). Only the organization the token names survives, as
+    ``claimed_org_id`` from OrgIdMiddleware's unverified decode.
+    """
+    return request.scope.get(BEARER_DROPPED_SCOPE_KEY) or request.headers.get("authorization", "")
 
 
 def counted_http_method(value) -> str:
@@ -602,10 +629,16 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
 
         # Extract request info
         method = request.method
-        path = request.url.path
+        # The path the router matches, as RateLimitMiddleware reads it, so
+        # /mcp%3Fx is off the transport here too (lead's review of #1899, round 9).
+        path = request.scope["path"]
+        # What the log lines and Sentry show. uvicorn unquotes the router's
+        # path, so %0A in the URL is a real newline in it, and that would forge
+        # a log line (#1223). url.path drops it, and this copy keeps the rest.
+        shown_path = printable_caller_text(path)
 
         # Extract auth info (without exposing full token)
-        auth_header = request.headers.get("authorization", "")
+        auth_header = presented_authorization(request)
         has_auth = "Bearer" in auth_header
         # The organization of the request being handled, and which of the three
         # possible origins produced it. Tracked at every assignment rather than
@@ -776,10 +809,10 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             if should_trace:
                 transaction = sentry_sdk.start_transaction(
                     op="http.server",
-                    name=f"{method} {path}"
+                    name=f"{method} {shown_path}"
                 )
                 transaction.set_tag("method", method)
-                transaction.set_tag("path", path)
+                transaction.set_tag("path", shown_path)
                 transaction.set_tag("has_auth", has_auth)
                 if org_id:
                     # Only set first 8 chars for privacy
@@ -994,16 +1027,16 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         )
 
         if is_scanner:
-            logging.debug(f"{Colors.GRAY}[scanner] {method:6} {path:40} │ {status:>3} │ {duration*1000:6.1f}ms{Colors.RESET}")
+            logging.debug(f"{Colors.GRAY}[scanner] {method:6} {shown_path:40} │ {status:>3} │ {duration*1000:6.1f}ms{Colors.RESET}")
         elif is_oauth_discovery:
             # RFC 9728: client probes resource to trigger WWW-Authenticate discovery — expected noise
-            logging.debug(f"{Colors.GRAY}[oauth-discovery] {method:6} {path:40} │ {status:>3} │ {duration*1000:6.1f}ms{Colors.RESET}")
+            logging.debug(f"{Colors.GRAY}[oauth-discovery] {method:6} {shown_path:40} │ {status:>3} │ {duration*1000:6.1f}ms{Colors.RESET}")
         elif is_sse_404:
             # Completely suppress /sse 404s - this is expected noise
             pass
         elif is_delete_400:
             # Log DELETE 400s at debug level only
-            logging.debug(f"{Colors.GRAY}{method:6} {path:20} │ {status} │ {duration*1000:6.1f}ms │ session_cleanup{Colors.RESET}")
+            logging.debug(f"{Colors.GRAY}{method:6} {shown_path:20} │ {status} │ {duration*1000:6.1f}ms │ session_cleanup{Colors.RESET}")
         elif is_metrics_200:
             # Completely suppress successful /metrics requests - high frequency monitoring traffic
             pass
@@ -1042,7 +1075,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 else:
                     display_path = f"mcp:{mcp_method}"
             else:
-                display_path = path
+                display_path = shown_path
 
             # Get user color for visual distinction between different users
             user_color = _get_user_color(user_id) if user_id else Colors.GRAY
@@ -1148,6 +1181,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             transport=resolve_transport(auth_header, claims),
             synthetic=request_is_synthetic(request),
             is_noise=is_noise or skip_reason is not None,
+            request=request,
         )
 
         return response
@@ -1170,6 +1204,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         transport=None,
         synthetic: bool = False,
         is_noise: bool,
+        request=None,
     ) -> None:
         """Ship one failure to the off-box record. Never raises, never blocks.
 
@@ -1187,6 +1222,11 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         keeps the second, because a 401 verified nothing (#996). That demotion
         deliberately does NOT happen here: putting it in the shipper means the
         next call site inherits it without knowing the rule exists.
+
+        ``request`` is read for who sent it (route, IP, country and user
+        agent), so a refused request can be traced to its sender
+        (tallyfy/mcp#1894). That is read only once a row is to be filed, since
+        the caller picks those headers and most requests file nothing.
         """
         try:
             if is_noise:
@@ -1221,6 +1261,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 org_id_source=org_id_source,
                 transport=transport,
                 synthetic=synthetic,
+                caller=caller_details(request) if request is not None else None,
             )
         except Exception as exc:  # pragma: no cover - emit already swallows
             logging.debug("event_log wiring failed (%s)", type(exc).__name__)

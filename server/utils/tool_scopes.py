@@ -227,6 +227,10 @@ TOOL_SCOPES: Dict[str, FrozenSet[str]] = {
     "create_group": _USERS_W,
     "delete_group": _USERS_W,
     "update_group": _USERS_W,
+    # tallyfy/mcp#1886. Writes nothing in Tallyfy, but files a support ticket in
+    # the person's name with their email, name and ids, so a read-only grant
+    # must not reach it. The users family, because it acts as the person.
+    "send_to_support": _USERS_W,
     # -- tasks --------------------------------------------------------------
     "get_guest_tasks": _TASKS_R,
     "get_my_tasks": _TASKS_R,

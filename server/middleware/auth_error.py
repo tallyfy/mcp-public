@@ -41,6 +41,19 @@ REJECTED_CREDENTIALS_ERROR_DESCRIPTION = (
     "The access token is expired, revoked, or invalid"
 )
 
+# What FastMCP's RequireAuthMiddleware says on the MCP transport when the
+# verifier rejects a bearer token (``_send_auth_error`` in
+# fastmcp/server/auth/middleware.py). This middleware keeps it. The rate limiter
+# answers an expired token it stops with the same words, so one token gets one
+# answer whether or not a limit holds (tallyfy/mcp#1894). The route census
+# compares the two on the real app, so a FastMCP upgrade that rewords it fails
+# there.
+VERIFIER_REJECTED_TOKEN_DESCRIPTION = (
+    "Authentication failed. The provided bearer token is invalid, expired, or no longer recognized by the server. "
+    "To resolve: clear authentication tokens in your MCP client and reconnect. "
+    "Your client should automatically re-register and obtain new tokens."
+)
+
 # The MCP transport, served at '/' and aliased at '/mcp' + '/mcp/' (see server.py).
 # This is the only auth-gated surface on the server, so it is the only place where
 # "you did not send a token" is the true diagnosis for a 401. The OAuth proxy routes
@@ -64,6 +77,36 @@ MCP_TRANSPORT_PATHS = ("/", "/mcp", "/mcp/")
 OAUTH_PROXY_PATHS = ("/mcp/oauth/register", "/mcp/oauth/authorize", "/mcp/oauth/token")
 
 
+def challenge_response(status_code: int, error: str, error_description: str) -> JSONResponse:
+    """The 401 or 403 an MCP client acts on: the challenge header and the MCP body.
+
+    This is the one place the server builds that header. AuthErrorMiddleware
+    answers with it. So does RateLimitMiddleware, which sits outside
+    AuthErrorMiddleware, for an expired token it stops on the MCP transport
+    while a limit holds (tallyfy/mcp#1894).
+    """
+    resource_metadata = protected_resource_metadata_url()
+    return JSONResponse(
+        content={
+            "error": error,
+            "error_description": error_description,
+            "_meta": {
+                "mcp/www_authenticate": {
+                    "error": error,
+                    "error_description": error_description,
+                    "resource_metadata": resource_metadata,
+                }
+            },
+        },
+        status_code=status_code,
+        headers={
+            "WWW-Authenticate": build_www_authenticate_header(
+                error, error_description, resource_metadata=resource_metadata
+            ),
+        },
+    )
+
+
 class AuthErrorMiddleware(BaseHTTPMiddleware):
     """
     Middleware that ensures all 401/403 responses include proper OAuth 2.1 headers.
@@ -85,8 +128,12 @@ class AuthErrorMiddleware(BaseHTTPMiddleware):
     }
 
     async def dispatch(self, request: Request, call_next):
+        # The path the router matches, as RateLimitMiddleware reads it, never
+        # url.path: /mcp%3Fx is routed off the transport, though its url.path
+        # reads /mcp (lead's review of #1899, round 9).
+        path = request.scope["path"]
         # Skip well-known and health endpoints
-        if request.url.path in self.SKIP_PATHS or request.url.path.startswith("/.well-known/"):
+        if path in self.SKIP_PATHS or path.startswith("/.well-known/"):
             return await call_next(request)
 
         response = await call_next(request)
@@ -97,7 +144,7 @@ class AuthErrorMiddleware(BaseHTTPMiddleware):
 
         # The proxy routes already speak OAuth, and their error is the
         # authorization server's, so it reaches the client as it was sent (#1690).
-        if request.url.path in OAUTH_PROXY_PATHS:
+        if path in OAUTH_PROXY_PATHS:
             return response
 
         # Always transform to ensure a proper JSON body is present.
@@ -130,7 +177,7 @@ class AuthErrorMiddleware(BaseHTTPMiddleware):
         # and so reports every 401 as a rejected token.
         is_no_credentials_challenge = (
             response.status_code == 401
-            and request.url.path in MCP_TRANSPORT_PATHS
+            and request.scope["path"] in MCP_TRANSPORT_PATHS
             and not self._bearer_credentials_presented(request)
         )
 
@@ -178,36 +225,11 @@ class AuthErrorMiddleware(BaseHTTPMiddleware):
             if original.get("error") in ("invalid_request", "invalid_token", "insufficient_scope"):
                 error = original["error"]
 
-        # Build WWW-Authenticate header
-        resource_metadata = protected_resource_metadata_url()
-        www_authenticate = build_www_authenticate_header(
-            error, error_description, resource_metadata=resource_metadata
-        )
-
-        # Build response body with MCP metadata
-        response_body = {
-            "error": error,
-            "error_description": error_description,
-            "_meta": {
-                "mcp/www_authenticate": {
-                    "error": error,
-                    "error_description": error_description,
-                    "resource_metadata": resource_metadata,
-                }
-            }
-        }
-
         # Demote OAuth discovery probes (POST/GET to a transport path without MCP body) to DEBUG.
-        if request.method in ("POST", "GET") and request.url.path in MCP_TRANSPORT_PATHS:
+        if request.method in ("POST", "GET") and request.scope["path"] in MCP_TRANSPORT_PATHS:
             logger.debug(f"Auth error returned: {error} (status={response.status_code}) [oauth-discovery]")
         else:
             logger.info(f"Auth error returned: {error} (status={response.status_code})")
 
-        return JSONResponse(
-            content=response_body,
-            status_code=response.status_code,
-            headers={
-                "WWW-Authenticate": www_authenticate,
-            }
-        )
+        return challenge_response(response.status_code, error, error_description)
 

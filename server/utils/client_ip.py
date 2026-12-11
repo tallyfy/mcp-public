@@ -10,6 +10,9 @@ drift apart:
   - server/middleware/rate_limit.py -- per-caller bucketing (issue #864)
   - server/routes/oauth.py        -- forwarding the caller IP upstream (#863)
 
+Since tallyfy/mcp#1894 the durable record of a failed request also names its
+caller, and ``caller_details`` builds that from the same rule.
+
 THE RULE, and why it is shaped this way. In Tallyfy's production topology the
 Cloudflare tunnel terminates on the same host, so ``request.client.host`` is
 loopback for every request and is useless as a caller identity on its own. The
@@ -28,6 +31,8 @@ connected", which is the safe direction for both an allowlist and a rate limit.
 """
 
 from ipaddress import ip_address, ip_network
+
+from constants import CALLER_TEXT_MAX_CHARS
 
 # Peer addresses whose forwarding headers we believe. Loopback covers the
 # same-host tunnel; the RFC1918 ranges cover Docker's default bridge, Docker
@@ -101,3 +106,39 @@ def resolve_forwardable_client_ip(request) -> str:
         if first:
             return first
     return ""
+
+
+def is_internal_caller(request) -> bool:
+    """Whether the request came from our own network with no caller address on it.
+
+    That is a sibling container such as the chat host, which sends every
+    person's requests from one address. A request from outside arrives through
+    Cloudflare and always carries the address Cloudflare saw.
+    """
+    peer_ip = request.client.host if request.client else ""
+    return is_trusted_proxy(peer_ip) and not resolve_forwardable_client_ip(request)
+
+
+def printable_caller_text(text: str) -> str:
+    """Text the caller chose, safe to log: printable characters only, cut to
+    ``CALLER_TEXT_MAX_CHARS``, so a newline in it cannot forge a log line."""
+    # Cut first: the caller picks this text and its length, and only the start is kept.
+    return "".join(ch for ch in text[:CALLER_TEXT_MAX_CHARS * 2] if ch.isprintable())[:CALLER_TEXT_MAX_CHARS]
+
+
+def caller_details(request) -> dict:
+    """Who sent this request, for the durable record of a failure (tallyfy/mcp#1894).
+
+    ``country`` is Cloudflare's ``CF-IPCountry``, believed on the same rule as
+    the address. The caller picks the path and the user agent, so both are cut
+    to ``CALLER_TEXT_MAX_CHARS`` printable characters.
+    """
+    peer_ip = request.client.host if request.client else ""
+    country = request.headers.get("cf-ipcountry", "").strip().upper() if is_trusted_proxy(peer_ip) else ""
+    return {
+        "route": printable_caller_text(request.url.path),
+        "ip": printable_caller_text(resolve_client_ip(request)),
+        # Two characters: a country code, or Cloudflare's own XX (unknown) and T1 (Tor).
+        "country": country if len(country) == 2 and country.isascii() and country.isalnum() else "",
+        "user_agent": printable_caller_text(request.headers.get("user-agent", "")),
+    }

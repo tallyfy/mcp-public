@@ -4,7 +4,8 @@ Middleware modules for MCP Server
 Available middleware:
 - RequestLoggingMiddleware: Logs request/response details with session tracking
 - AuthErrorMiddleware: Transforms auth errors to OAuth 2.1 compliant format
-- RateLimitMiddleware: Per-IP rate limiting for unauthenticated requests
+- RateLimitMiddleware: Limits requests with no token for each address, and
+  tokens that keep failing for each address and for the whole server (#1894)
 - DownstreamAuthChallengeMiddleware: Rewrites a 2xx MCP response into a 401
   challenge when a tool's Tallyfy API call came back 401, so the client
   re-runs its OAuth flow instead of being told the call succeeded (#652).

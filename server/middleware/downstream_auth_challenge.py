@@ -530,8 +530,9 @@ class DownstreamAuthChallengeMiddleware:
 
     It emits a plain OAuth error body and lets ``AuthErrorMiddleware``, which
     wraps it, attach the ``WWW-Authenticate`` header carrying the RFC 9728
-    ``resource_metadata`` pointer. That middleware is the single place in this
-    server that builds the challenge header, and this change keeps it that way.
+    ``resource_metadata`` pointer. The header is built in one function,
+    ``challenge_response`` in ``middleware/auth_error.py``, which
+    ``RateLimitMiddleware`` also calls.
     """
 
     def __init__(self, app: Callable):

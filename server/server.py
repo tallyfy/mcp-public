@@ -14,6 +14,8 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route
+from starlette.status import WS_1008_POLICY_VIOLATION
+from starlette.websockets import WebSocketClose
 
 from constants import (
     ACCEPTED_MCP_RESOURCES,
@@ -432,8 +434,9 @@ app.routes.append(Route("/{path:path}", catch_all_not_found, methods=["GET", "PO
 # each new middleware at the front of the list and builds the stack in reverse.
 # Being inside AuthErrorMiddleware is the point: this emits a plain OAuth error
 # body and AuthErrorMiddleware attaches the WWW-Authenticate header carrying the
-# RFC 9728 resource_metadata pointer, so that middleware stays the single place
-# in this server that builds a challenge header.
+# RFC 9728 resource_metadata pointer. The header is built in one function,
+# challenge_response in middleware/auth_error.py, which RateLimitMiddleware
+# also calls.
 app.add_middleware(DownstreamAuthChallengeMiddleware)
 
 # Add auth error middleware (transforms 401/403 to OAuth 2.1 compliant format)
@@ -443,11 +446,37 @@ app.add_middleware(AuthErrorMiddleware)
 # Add request logging middleware
 app.add_middleware(RequestLoggingMiddleware)
 
-# Add rate limiting for unauthenticated requests
-app.add_middleware(RateLimitMiddleware)
+# Rate limiting: requests with no token, and tokens that keep failing (#1894).
+# It is handed the verifier's signature and expiry check, so that a caller whose
+# valid token Tallyfy's key signed is never refused, whatever else was sent from
+# its address or any other. The check records no metric, so the verifier still
+# counts each token once.
+app.add_middleware(RateLimitMiddleware, signed_state=auth_handler.signed_state)
 
-# Root landing page (outermost — runs first, before rate limiting)
+# Root landing page (runs before rate limiting)
 app.add_middleware(RootLandingMiddleware)
+
+
+class RefuseWebSocketMiddleware:
+    """Close every WebSocket upgrade before any layer reads it. No route here
+    serves one. RateLimitMiddleware passes any scope that is not HTTP straight
+    on, and the authentication FastMCP adds checks a WebSocket's bearer too, so
+    an upgrade with a forged token reached the token verifier with no limit
+    (lead's review of #1899, round 8). OrgIdMiddleware, outside this one, reads
+    nothing from a scope that is not HTTP."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            await WebSocketClose(code=WS_1008_POLICY_VIOLATION)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# Outermost of the app's own layers, so it runs before anything authenticates.
+app.add_middleware(RefuseWebSocketMiddleware)
 
 # Add OrgId middleware to extract and store org_id from requests
 app = OrgIdMiddleware(app)
