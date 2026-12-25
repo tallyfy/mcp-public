@@ -8,6 +8,7 @@ API endpoint, subject to:
   per-DEPLOYMENT and all-or-nothing; there is no per-org gate anywhere in
   this server (see the note at ``_ENABLED``).
 - Path validation against the live OpenAPI spec (``tallyfy_spec_cache``).
+- One resolved path is looked up, judged, logged and sent (#1947).
 - Block-list of admin / oauth / metrics surfaces (``tallyfy_endpoint_allowlist``).
 - Audit logging for every write call.
 
@@ -105,7 +106,7 @@ from utils.auth_context import (
     get_user_id_from_token,
 )
 from utils.fastmcp_errors import handle_tallyfy_errors
-from utils.tallyfy_endpoint_allowlist import check as allowlist_check
+from utils.tallyfy_endpoint_allowlist import check as allowlist_check, resolve_path
 from utils.tallyfy_spec_cache import SPEC_CACHE
 
 logger = logging.getLogger(__name__)
@@ -420,8 +421,18 @@ async def _execute(
     user_id = get_user_id_from_token()
     method_u = method.upper()
 
-    # Substitute {org} before spec lookup so the template match works.
-    resolved_path = _substitute_path_params(path, org_id)
+    # Substitute {org} before spec lookup so the template match works, then
+    # resolve the path. Everything below reads this one value, and the request
+    # goes to it, so what is checked is what is sent (#1947).
+    try:
+        resolved_path = resolve_path(_substitute_path_params(path, org_id))
+    except ValueError as exc:
+        raise ToolError(
+            f"The path {path} cannot be resolved: it goes above the root, or a "
+            "part of it holds a backslash, an encoded slash, a dot encoded twice "
+            "or bytes that are not text. Nothing was sent to Tallyfy. "
+            "Write the path out in full, such as /organizations/{org}/tags."
+        ) from exc
 
     # Spec validation — loaded at startup; refreshed hourly.
     # On-demand load as fallback: if the startup event didn't fire in time,
@@ -532,19 +543,19 @@ _SHARED_RULES = (
     "first-class tool. If none fits, say direct API access is off here and that "
     "the user can call the Tallyfy API with their own personal access token "
     f"({TALLYFY_API_GUIDE_URL}).\n\n"
+    "The path is resolved before it is checked, and sent as resolved. One "
+    "with a backslash or an encoded slash is refused. "
     "Paths under /support, /auth, /oauth, /metrics, /health, /ready and "
-    "/debug are BLOCKED and return an error. This is a PATH-PREFIX block "
-    "list and nothing more: it does NOT restrict administrative actions, "
+    "/debug are BLOCKED and return an error. This is a PATH-PREFIX list "
+    "only: it does NOT restrict administrative actions, "
     "because api-v2 gates those by middleware on ordinary org-scoped paths "
     "(changing a member's role, disabling, deleting, approving or rejecting "
     "a member, and renaming or deleting a job title) rather than behind an "
-    "/admin prefix. Those remain "
-    "reachable here, limited only by the caller's own permissions. The "
-    "path MUST exist "
-    "in the live Tallyfy OpenAPI spec (auto-refreshed hourly); confirm it "
-    f"at {TALLYFY_API_DOCS_URL}. The '{{org}}' placeholder is substituted "
-    "with the authenticated org_id, so pass it literally. Other path "
-    "params (template_id, user_id) you supply yourself. "
+    "/admin prefix. Those stay "
+    "reachable, within the caller's permissions. The path MUST exist "
+    "in the live OpenAPI spec; confirm it "
+    f"at {TALLYFY_API_DOCS_URL}. Pass '{{org}}' literally: the server fills "
+    "it in. Supply other path params (template_id, user_id) yourself. "
     "Returns {status_code, headers, body}."
 )
 

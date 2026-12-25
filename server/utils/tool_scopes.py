@@ -76,8 +76,10 @@ twice.
 
 Tracked as tallyfy/mcp#1003. That issue records **0 of 110** measured on
 ``origin/production`` at ``1e47610`` on 2026-08-25; both figures are correct for
-their date and their ref, and 110 to 113 is three tools added since (all three
-exempt: ``search_product_docs``, ``get_org_context``, ``update_org_context``).
+their date and their ref, and 110 to 113 is three tools added since
+(``search_product_docs``, ``get_org_context`` and ``update_org_context``, all
+three exempt then; ``update_org_context`` has needed any one write scope since
+tallyfy/mcp#1946).
 Do not edit either number to match the other.
 
 THE ONE RULE THAT MUST NOT BE BROKEN
@@ -147,7 +149,14 @@ Exempt tools
 that reach no Tallyfy resource family at all, plus the two identity/utility reads
 api-v2's own middleware deliberately leaves unmapped so it "never breaks
 identity/utility endpoints". Every entry carries its reason, and the completeness
-test requires an entry in exactly one of the two tables.
+test requires an entry in exactly one of the three tables.
+
+Any write scope
+---------------
+``ANY_WRITE_SCOPE_TOOLS`` holds the tools that change something no scope family
+names, which today is org memory (tallyfy/mcp#1946). A scoped token needs one
+write scope, whichever family it is in, so a read-only grant cannot save.
+``update_org_context`` was in ``EXEMPT_TOOLS`` until then.
 
 Related, and FIXED SEPARATELY in #856: ``utils.tallyfy_endpoint_allowlist``'s
 write gate was fed by ``auth_context.get_jwt_scopes()``, which reads
@@ -420,19 +429,22 @@ EXEMPT_TOOLS: Dict[str, str] = {
         "membership via the Tallyfy API before anything is read. Revisit if a "
         "memory scope pair is ever minted (#1036)."
     ),
-    "update_org_context": (
-        "Writes the org memory document to the MCP server's own R2 store, so "
-        "no mcp_scopes resource family covers it. Same protection as "
-        "get_org_context: no org parameter exists, and the org id is either a "
-        "verified token claim or is confirmed against the caller's membership "
-        "before anything is written. Revisit if a memory scope pair is ever "
-        "minted (#1036)."
-    ),
     "get_organization": (
         "Organization bootstrap. Reads /organizations/{org}, which carries no "
         "resource segment, so api-v2's EnforceMcpTokenScopes returns null for "
         "it and leaves it ungated. Gating it here would break a client's first "
         "call without protecting a resource family."
+    ),
+}
+
+# Tools a scoped token may call with ANY one write scope, each with the reason
+# no single family fits.
+ANY_WRITE_SCOPE_TOOLS: Dict[str, str] = {
+    "update_org_context": (
+        "Writes the org memory document to the MCP server's own R2 store, so no "
+        "mcp_scopes resource family covers it. The tool itself also asks for an "
+        "administrator of the organization (#1946). Revisit if a memory scope "
+        "pair is ever minted (#1036)."
     ),
 }
 
@@ -442,7 +454,8 @@ class ScopeDecision:
     """The outcome of one scope check, and why."""
 
     allowed: bool
-    # One of: no_mcp_scopes_claim | exempt | granted | scope_missing | unmapped_tool
+    # One of: no_mcp_scopes_claim | exempt | granted | scope_missing |
+    # any_write_scope_missing | unmapped_tool
     reason: str
     required: FrozenSet[str] = frozenset()
     missing: FrozenSet[str] = frozenset()
@@ -471,9 +484,9 @@ def scope_satisfied(required: str, granted: FrozenSet[str]) -> bool:
 def required_scopes_for_tool(tool_name: str) -> Optional[FrozenSet[str]]:
     """The scopes ``tool_name`` requires, or ``None`` when it is exempt.
 
-    Raises nothing for an unknown tool -- callers must distinguish "exempt" from
-    "unknown", which ``decide`` does. Use that unless you specifically want the
-    table lookup.
+    Raises nothing for an unknown tool, nor for one in ``ANY_WRITE_SCOPE_TOOLS``
+    -- callers must distinguish those from "exempt", which ``decide`` does. Use
+    that unless you specifically want the table lookup.
     """
     if tool_name in EXEMPT_TOOLS:
         return None
@@ -499,6 +512,16 @@ def decide(tool_name: str, granted: Optional[Iterable[str]]) -> ScopeDecision:
 
     if tool_name in EXEMPT_TOOLS:
         return ScopeDecision(allowed=True, reason="exempt")
+
+    if tool_name in ANY_WRITE_SCOPE_TOOLS:
+        if granted_set & ALL_WRITE_SCOPES:
+            return ScopeDecision(allowed=True, reason="granted", required=ALL_WRITE_SCOPES)
+        return ScopeDecision(
+            allowed=False,
+            reason="any_write_scope_missing",
+            required=ALL_WRITE_SCOPES,
+            missing=ALL_WRITE_SCOPES,
+        )
 
     required = TOOL_SCOPES.get(tool_name)
     if required is None:

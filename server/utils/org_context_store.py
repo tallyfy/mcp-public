@@ -3,7 +3,9 @@
 One markdown document per organization, at ``mcp-org-fs/{org_id}/org/context.md``
 in the bucket named by ``R2_ORG_FS_BUCKET``. The version a write replaces is kept
 at ``context.md.prev``, written AFTER the new document rather than before it;
-``write_context`` explains why that ordering is the safe one.
+``write_context`` explains why that ordering is the safe one. Each document
+carries who saved it and when, as object metadata (#1946), so its bytes and the
+size limit stay the document's own.
 
 Two properties are deliberate and load-bearing:
 
@@ -25,13 +27,20 @@ import logging
 import os
 import re
 import threading
-from typing import Optional
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 
 _ORG_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 _KEY_TEMPLATE = "mcp-org-fs/{org_id}/org/context.md"
+_CONTENT_TYPE = "text/markdown; charset=utf-8"
+
+# The object metadata keys (#1946). S3 and R2 hand them back in lower case.
+_SAVED_BY = "saved-by"
+_SAVED_AT = "saved-at"
 
 # Lazily built, per-process. boto3 clients are thread-safe for use; creation
 # is guarded so concurrent first calls do not build two.
@@ -41,6 +50,19 @@ _client_lock = threading.Lock()
 
 class OrgContextStoreError(Exception):
     """The store could not complete an operation it was configured for."""
+
+
+@dataclass(frozen=True)
+class SavedContext:
+    """The org's document, with who saved it and when.
+
+    ``saved_by`` is a Tallyfy user id and ``saved_at`` a UTC time such as
+    ``2026-12-24T06:51:03Z``. Both are None for a document saved before #1946.
+    """
+
+    content: str
+    saved_by: Optional[str] = None
+    saved_at: Optional[str] = None
 
 
 def is_configured() -> bool:
@@ -120,7 +142,7 @@ def _is_missing_key_error(exc) -> bool:
     return code in {"NoSuchKey", "404", "NotFound"}
 
 
-def read_context(org_id: str) -> Optional[str]:
+def read_context(org_id: str) -> Optional[SavedContext]:
     """The org's context document, or None when none has ever been written.
 
     Raises OrgContextStoreError for anything that is not a clean miss, so a
@@ -145,11 +167,25 @@ def read_context(org_id: str) -> Optional[str]:
         raise OrgContextStoreError(
             f"the memory store could not be read ({type(exc).__name__})"
         )
-    return body.decode("utf-8", errors="replace")
+    metadata = response.get("Metadata") or {}
+    return SavedContext(
+        content=body.decode("utf-8", errors="replace"),
+        saved_by=metadata.get(_SAVED_BY),
+        saved_at=metadata.get(_SAVED_AT),
+    )
 
 
-def write_context(org_id: str, content: str) -> None:
+def _put(client, key: str, body: bytes, metadata: Dict[str, str]) -> None:
+    client.put_object(
+        Bucket=_bucket(), Key=key, Body=body, ContentType=_CONTENT_TYPE, Metadata=metadata
+    )
+
+
+def write_context(org_id: str, content: str, saved_by: str) -> None:
     """Full-rewrite the org's context document, preserving the prior version.
+
+    ``saved_by`` is the user id of the person saving. It is stored with the
+    UTC time of the save. The kept prior version keeps its own two values.
 
     R2 has no rename and no transaction, so this is ordered to make the two
     possible partial outcomes both harmless. The current document is read
@@ -165,8 +201,11 @@ def write_context(org_id: str, content: str) -> None:
     """
     key = _key_for(org_id)
     client = _client_or_error()
+    previous_metadata: Dict[str, str] = {}
     try:
-        previous = client.get_object(Bucket=_bucket(), Key=key)["Body"].read()
+        response = client.get_object(Bucket=_bucket(), Key=key)
+        previous = response["Body"].read()
+        previous_metadata = response.get("Metadata") or {}
     except Exception as exc:
         if not _is_missing_key_error(exc):
             logger.warning(
@@ -177,13 +216,9 @@ def write_context(org_id: str, content: str) -> None:
                 f"({type(exc).__name__}); nothing was overwritten"
             )
         previous = None  # First-ever write: nothing to preserve.
+    saved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        client.put_object(
-            Bucket=_bucket(),
-            Key=key,
-            Body=content.encode("utf-8"),
-            ContentType="text/markdown; charset=utf-8",
-        )
+        _put(client, key, content.encode("utf-8"), {_SAVED_BY: saved_by, _SAVED_AT: saved_at})
     except Exception as exc:
         logger.warning("org context write failed for key %s: %s", key, type(exc).__name__)
         raise OrgContextStoreError(
@@ -192,12 +227,7 @@ def write_context(org_id: str, content: str) -> None:
     if previous is None:
         return
     try:
-        client.put_object(
-            Bucket=_bucket(),
-            Key=key + ".prev",
-            Body=previous,
-            ContentType="text/markdown; charset=utf-8",
-        )
+        _put(client, key + ".prev", previous, previous_metadata)
     except Exception as exc:
         # The new document is already stored, which is what the caller asked
         # for, so this is not an error to raise. It leaves a .prev one version

@@ -58,7 +58,7 @@ The tools, grouped by area:
 | Files | read and upload files attached to form fields, kickoff fields and task comments |
 | API fallback | read from or write to any Tallyfy REST endpoint that has no dedicated tool |
 | Product docs | search the public Tallyfy documentation index |
-| Org memory | read and update a per-organization memory document held server-side |
+| Org memory | read a per-organization memory document held server-side, which administrators keep up to date |
 
 Almost every tool calls the public Tallyfy API on behalf of the authenticated user (the exceptions read the public docs index and the server-side org memory store). There are no write operations the signed-in user could not perform in the Tallyfy app directly.
 

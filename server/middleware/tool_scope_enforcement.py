@@ -100,6 +100,13 @@ def denial_message(tool_name: str, decision: ScopeDecision) -> str:
         )
 
     missing = ", ".join(sorted(decision.missing))
+    if decision.reason == "any_write_scope_missing":
+        return (
+            f"This application was not granted a permission to change anything, "
+            f"and '{tool_name}' needs at least one of: {missing}. Re-authorize "
+            f"the connection and approve one, or use a tool covered by the "
+            f"scopes you already hold."
+        )
     plural = "permissions" if len(decision.missing) > 1 else "permission"
     return (
         f"This application was not granted the '{missing}' {plural} needed to "

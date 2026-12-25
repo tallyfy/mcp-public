@@ -18,6 +18,7 @@ from utils.fastmcp_types import (
     GenericDict,
     GenericList,
     OptionalString,
+    ProcessOrTemplateId,
 )
 from utils.sdk_client import TallyfySDK
 from utils.sdk_serializer import compact_result, serialize_dataclass
@@ -368,7 +369,7 @@ treat it as already-done, not as a failure to retry.
     @handle_tallyfy_errors("add object to folder")
     def add_object_to_folder(
         folder_id: FolderId,
-        object_id: str,
+        object_id: ProcessOrTemplateId,
         object_type: str,
     ) -> GenericDict:
         """

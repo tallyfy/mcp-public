@@ -3,6 +3,10 @@
 ``tallyfy_api_read`` and ``tallyfy_api_write`` both route through this gate.
 
 Policy:
+- **One path is judged and sent (#1947)**: ``resolve_path`` decodes the path
+  once and works out ``.`` and ``..``. Every rule below reads the result, and
+  ``tools/api_fallback.py`` sends that same result. A path that cannot be
+  resolved is refused.
 - **Block-list is ABSOLUTE**: any path matching a block pattern is rejected
   regardless of method or scope. Block patterns cover internal/admin
   surfaces (/admin, /support, /webhooks/internal, /auth, /oauth, /metrics,
@@ -94,16 +98,18 @@ are properties of the code rather than opinions:
    scopes, so the module is not going away regardless.
 
 Issues: #171 (original), #746 (the gate could never fire),
-#856 (it was reading a claim Tallyfy tokens never carry)
+#856 (it was reading a claim Tallyfy tokens never carry),
+#1947 (the path that is judged is the path that is sent)
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import FrozenSet, Iterable, Optional, Tuple
+from typing import FrozenSet, Iterable, List, Optional, Tuple
+from urllib.parse import quote, unquote
 
 # Absolute block-list — path prefixes that MUST NOT be reachable via the
-# fallback tool. Patterns are matched against the normalized path (no
+# fallback tool. Patterns are matched against the resolved path (no
 # trailing slash, no query string).
 _BLOCKED_PREFIXES: Tuple[re.Pattern, ...] = (
     # NOTE (#622 item 9): this pattern currently matches NOTHING. api-v2 has no
@@ -130,7 +136,7 @@ _BLOCKED_PREFIXES: Tuple[re.Pattern, ...] = (
     re.compile(r"^/debug(/|$)"),
 )
 
-# Scope requirements for writes. The regex matches the normalized path; the
+# Scope requirements for writes. The regex matches the resolved path; the
 # second value is the scope that must be present in the token's ``mcp_scopes``
 # claim. NOT the ``scope`` / ``scp`` claim, which a Tallyfy token never carries
 # -- see the module docstring and #856.
@@ -174,7 +180,7 @@ class AllowlistResult:
     """Outcome of a single allowlist check."""
 
     allowed: bool
-    reason: Optional[str] = None       # "blocked" / "scope_missing:X" / None
+    reason: Optional[str] = None       # "blocked" / "scope_missing:X" / "unresolved_path" / None
     required_scope: Optional[str] = None
     is_destructive: bool = False
     # True when the caller presented an ``mcp_scopes`` claim, so the scope
@@ -186,11 +192,45 @@ class AllowlistResult:
     scope_gated: bool = False
 
 
+# What a segment may not hold once it is decoded: a slash or a backslash, which
+# the API's router reads as the end of the segment, or a second encoding of
+# either or of a dot.
+_UNRESOLVED_RE = re.compile(r"[/\\]|%2e|%2f|%5c", re.IGNORECASE)
+
+# The characters a segment holds as they are (RFC 3986 ``pchar``, beside the
+# letters, digits and ``-._~`` that ``quote`` never touches). ``httpx`` leaves a
+# path written this way unchanged.
+_SEGMENT_SAFE = "!$&'()*+,;=:@"
+
+
+def resolve_path(path: str) -> str:
+    """The one spelling of ``path`` that is judged and sent. Keeps the query string.
+
+    Each segment is decoded once, as the API's router does, empty and ``.``
+    segments are dropped, and ``..`` removes the segment before it.
+
+    Raises:
+        ValueError: the path goes above the root, a segment does not decode
+            to text, or a segment still holds a slash, a backslash, or an
+            encoded slash, backslash or dot after it is decoded. Guessing which
+            route such a path means is not this module's to do.
+    """
+    typed, mark, query = path.partition("?")
+    resolved: List[str] = []
+    for typed_segment in typed.split("/"):
+        segment = unquote(typed_segment, errors="strict")
+        if _UNRESOLVED_RE.search(segment) or (segment == ".." and not resolved):
+            raise ValueError(f"the path cannot be resolved at {typed_segment!r}")
+        if segment == "..":
+            resolved.pop()
+        elif segment not in ("", "."):
+            resolved.append(quote(segment, safe=_SEGMENT_SAFE))
+    return "/" + "/".join(resolved) + mark + query
+
+
 def _normalize_path(path: str) -> str:
-    norm = path.split("?", 1)[0].rstrip("/")
-    if not norm.startswith("/"):
-        norm = "/" + norm
-    return norm or "/"
+    """The resolved path without its query string, which is what the rules read."""
+    return resolve_path(path).partition("?")[0]
 
 
 def is_blocked(path: str) -> bool:
@@ -234,6 +274,14 @@ def check(
             acquiring the opposite behaviour.
     """
     method_u = method.upper()
+    try:
+        path = resolve_path(path)
+    except ValueError:
+        return AllowlistResult(
+            allowed=False,
+            reason="unresolved_path",
+            is_destructive=method_u in _WRITE_METHODS,
+        )
     read_only_post = is_read_only_post(method_u, path)
     # A POST that only reads is neither destructive nor write-scope gated (#1660).
     is_destructive = method_u in _WRITE_METHODS and not read_only_post

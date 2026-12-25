@@ -40,6 +40,7 @@ from utils.fastmcp_types import (
     OpenToEveryone,
     OptionalBool,
     OptionalString,
+    OptionalTemplateId,
     PageNumber,
     PageOffset,
     RemovePermissionGroupIds,
@@ -891,7 +892,7 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
     @track_tool_execution("get_template")
     @handle_tallyfy_errors("get template")
     def get_template(
-        template_id: OptionalString = "",
+        template_id: OptionalTemplateId = "",
         template_name: OptionalString = "",
         step_offset: int = 0,
     ) -> GenericDict:

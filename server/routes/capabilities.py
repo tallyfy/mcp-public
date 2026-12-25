@@ -51,7 +51,7 @@ CATEGORY_DESCRIPTIONS = [
     ("User Interaction", "user_interaction", "Structured user questions, ranking, and confirmation"),
     ("Template Mapping Validation", "template_mapping_validation", "Deterministic validation of a drafted template mapping before it is built"),
     ("Universal API Fallback", "api_fallback", "Catch-all read and write access to any Tallyfy REST API endpoint"),
-    ("Org Memory", "org_context", "Per-organization curated memory document: read and full-rewrite update, stored server-side"),
+    ("Org Memory", "org_context", "Per-organization curated memory document, stored server-side: every member reads it, an administrator replaces it"),
     ("File Management", "file_management", "Read and upload files attached to form fields, kickoff fields and task comments"),
     ("Automation History", "automation_history", "Why a step in a running process is shown or hidden, and which running processes still hold a step open, read from what Tallyfy recorded"),
 ]

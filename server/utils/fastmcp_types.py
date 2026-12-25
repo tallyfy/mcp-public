@@ -235,6 +235,16 @@ TemplateId = Annotated[str, Field(
     max_length=32
 )]
 
+# Optional counterpart to TemplateId (#1701), for a tool that takes an id or a
+# name. An empty id passes, for the reason given above OptionalProcessId.
+OptionalTemplateId = Annotated[Optional[str], Field(
+    default=None,
+    max_length=32,
+    pattern="^(?:[a-f0-9]{32})?$",
+    description="Template (checklist) ID, a 32-character hex string",
+    examples=["a1b2c3d4e5f6789012345678901234ef"]
+)]
+
 # api-v2: CreateChecklistRequest.php:15 / UpdateChecklistRequest.php:16 -> 'required|max:250'
 TemplateTitle = Annotated[str, Field(
     min_length=1,
@@ -648,6 +658,16 @@ FolderId = Annotated[str, Field(
     pattern="^[a-f0-9]{32}$",
     description="Folder ID (32-character hexadecimal string)",
     examples=["7c9e6679742540de944be07fc1f90ae7"]
+)]
+
+# What add_object_to_folder files (#1701). A process id and a template id have
+# the same format.
+ProcessOrTemplateId = Annotated[str, Field(
+    min_length=32,
+    max_length=32,
+    pattern="^[a-f0-9]{32}$",
+    description="ID of the process or template to file (32-character hexadecimal string)",
+    examples=["c7d8e9f0a1b2c3d4e5f60718293a4b5c"]
 )]
 
 # api-v2: CreateFolderRequest.php:16 / UpdateFolderRequest.php:21 -> 'required|max:32'

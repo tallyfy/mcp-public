@@ -275,7 +275,9 @@ If user doesn't provide all required info, ASK them before calling this tool."""
         annotations=ToolAnnotations(
             title="Invite user to organization",
             readOnlyHint=False,
-            destructiveHint=False,
+            # destructiveHint (tallyfy/mcp#1948): it can hand a new person administrator rights, and clients decide from this mark
+            # whether to ask their user first.
+            destructiveHint=True,
             idempotentHint=False,
             openWorldHint=True,
         ),
