@@ -6,7 +6,7 @@ Tools for managing templates, steps, and template health
 import logging
 import re
 from functools import partial
-from typing import Annotated, Any, Dict
+from typing import Annotated, Any, Dict, Iterable
 
 from email_validator import EmailNotValidError, validate_email
 from fastmcp.exceptions import ToolError
@@ -17,6 +17,7 @@ from tallyfy import TallyfyError, TallyfyUnexpectedResponseError
 
 from constants import DEFAULT_PAGE_SIZE
 from metrics import track_tool_execution
+from tools.form_fields import PHONE_FIELD_NOTE
 from utils import query_engine
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
 from utils.authoring_payloads import (
@@ -25,6 +26,7 @@ from utils.authoring_payloads import (
     TemplateUpdateData,
     documented_payload,
 )
+from utils.confirmations import FIRST_CALL, preview_first
 from utils.fastmcp_errors import (
     handle_tallyfy_errors,
     is_unreadable_answer,
@@ -35,6 +37,7 @@ from utils.fastmcp_errors import (
 from utils.fastmcp_types import (
     AddPermissionGroupIds,
     AddPermissionMemberIds,
+    ConfirmationId,
     GenericDict,
     GenericList,
     OpenToEveryone,
@@ -53,8 +56,9 @@ from utils.fastmcp_types import (
     TemplateTitle,
 )
 from utils.pagination import fetch_single_page
+from utils.query_lists import groups_by_id, members_by_id
 from utils.sdk_client import TallyfySDK
-from utils.sdk_reads import required_list
+from utils.sdk_reads import read_together, required_list
 from utils.sdk_serializer import (
     MAX_RESULT_BYTES,
     TRUNCATION_MARKER_PREFIX,
@@ -78,11 +82,14 @@ from utils.template_permissions import (
     changed_result,
     creator_unclear_refusal,
     elsewhere_refusal,
+    held_group_ids,
     held_member_ids,
+    named_template,
     names_refused,
     one_change_at_a_time,
     open_refusal,
     plan_change,
+    planned,
     refusal,
     unchanged_result,
     unconfirmed,
@@ -940,7 +947,7 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
 
     @mcp.tool(
         name="get_all_templates",
-        description="List templates (checklists), pinned first, then the most recently changed. Each row carries at least id, title, type, starred, is_pinned, started_processes, created_at, created_by, last_updated, last_updated_by, status, folder_id and steps_count. For a template's kickoff fields, steps or automations, call get_template or get_kickoff_fields with its id; do not rely on these rows for them. Returns 20 per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count. When there is more than one page, find the templates a person names with search_for_templates and their words rather than reading page 1 as the whole list. Optional: filter by folder name or folder ID.",
+        description="List templates (checklists), pinned first, then the most recently changed. Each row carries at least id, title, type, starred, is_pinned, started_processes, created_at, created_by, last_updated, last_updated_by, status, folder_id and steps_count. For a template's kickoff fields, steps or automations, call get_template or get_kickoff_fields with its id; do not rely on these rows for them. Returns 20 per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count. A page far down the list takes longer. When there is more than one page, find the templates a person names with search_for_templates and their words rather than reading page 1 as the whole list. Optional: filter by folder name or folder ID.",
         tags=["templates", "blueprints", "read-only", "management"],
         annotations=ToolAnnotations(
             title="Get all templates",
@@ -992,6 +999,7 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
                 page_offset=page_offset or 0,
                 compact_fields=["guidance"],
             )
+            # The classic list stays as the fallback when the engine cannot answer.
             classic = partial(
                 fetch_single_page,
                 sdk.templates.get_all_templates, org_id,
@@ -1044,8 +1052,53 @@ REQUIRED: 'template_id' AND 'step_id' (both 32-char hex). Never call without bot
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            # One extra round trip, DELIBERATELY. The SDK's dependency walk does
+            # not look at deadlines, and re-implementing it here to save a call
+            # would create a second copy that drifts from the first. So the two
+            # reads run together.
+            #
+            # This one is best-effort ON PURPOSE. Before it was added, this tool
+            # returned the automation dependencies it had already fetched; a
+            # transient failure on this second call must not take those away.
+            # But it must not report a clean anchor check either, so on failure
+            # it answers None, the count is LEFT UNSET and the reason is stated.
+            # An absent count means "not checked"; 0 means "checked, and there
+            # are none".
+            def read_deadline_anchors():
+                try:
+                    template = sdk.templates.get_template(
+                        org_id, template_id=template_id, with_="steps"
+                    )
+                    # What separates "checked" from "not checked", which is the whole
+                    # contract stated just above. A template whose `steps` is None
+                    # (SDK 4.0: the read did not carry the include) is a payload this
+                    # never read, and answering `deadline_anchor_count: 0` about it
+                    # would be a confident lie; an answer with no template at all
+                    # raises in the SDK. Both reach the `except` below, which already
+                    # IS the unavailable path. An EMPTY list is a real answer: a
+                    # template with no steps holds no step anchored anywhere.
+                    steps = template.steps
+                    if not isinstance(steps, list):
+                        raise TallyfyUnexpectedResponseError(
+                            "the template read carried no 'steps' include",
+                            missing_fields=["steps"],
+                        )
+                    return _deadline_anchors(steps, step_id)
+                except Exception as exc:  # noqa: BLE001 - degrade, never fail the call
+                    # The SDK names what an unreadable answer lacked (missing_fields),
+                    # so the log says it without parsing the message.
+                    missing = getattr(exc, "missing_fields", None)
+                    logger.warning(
+                        "Deadline-anchor pre-flight failed for step %s: %s%s", step_id, exc,
+                        f" (missing {', '.join(missing)})" if missing else "",
+                    )
+                    return None
+
             try:
-                result = sdk.templates.get_step_dependencies(org_id, template_id, step_id)
+                result, anchors = read_together(
+                    lambda: sdk.templates.get_step_dependencies(org_id, template_id, step_id),
+                    read_deadline_anchors,
+                )
             except TallyfyError as e:
                 refusal = step_not_in_template(e, template_id, step_id)
                 if refusal is not None:
@@ -1058,43 +1111,7 @@ REQUIRED: 'template_id' AND 'step_id' (both 32-char hex). Never call without bot
             dependencies = payload.setdefault("dependencies", {})
             complexity = payload.setdefault("complexity_analysis", {})
 
-            # One extra round trip, DELIBERATELY. The SDK's dependency walk does
-            # not look at deadlines, and re-implementing it here to save a call
-            # would create a second copy that drifts from the first.
-            #
-            # This is best-effort ON PURPOSE. Before it was added, this tool
-            # returned the automation dependencies it had already fetched; a
-            # transient failure on this second call must not take those away.
-            # But it must not report a clean anchor check either, so on failure
-            # the count is LEFT UNSET and the reason is stated. An absent count
-            # means "not checked"; 0 means "checked, and there are none".
-            try:
-                template = sdk.templates.get_template(
-                    org_id, template_id=template_id, with_="steps"
-                )
-                # What separates "checked" from "not checked", which is the whole
-                # contract stated just above. A template whose `steps` is None
-                # (SDK 4.0: the read did not carry the include) is a payload this
-                # never read, and answering `deadline_anchor_count: 0` about it
-                # would be a confident lie; an answer with no template at all
-                # raises in the SDK. Both reach the `except` below, which already
-                # IS the unavailable path. An EMPTY list is a real answer: a
-                # template with no steps holds no step anchored anywhere.
-                steps = template.steps
-                if not isinstance(steps, list):
-                    raise TallyfyUnexpectedResponseError(
-                        "the template read carried no 'steps' include",
-                        missing_fields=["steps"],
-                    )
-                anchors = _deadline_anchors(steps, step_id)
-            except Exception as exc:  # noqa: BLE001 - degrade, never fail the call
-                # The SDK names what an unreadable answer lacked (missing_fields),
-                # so the log says it without parsing the message.
-                missing = getattr(exc, "missing_fields", None)
-                logger.warning(
-                    "Deadline-anchor pre-flight failed for step %s: %s%s", step_id, exc,
-                    f" (missing {', '.join(missing)})" if missing else "",
-                )
+            if anchors is None:
                 if isinstance(dependencies, dict):
                     dependencies["deadline_anchors_unavailable"] = (
                         "The deadline-anchor check could not run, so this result does "
@@ -1627,7 +1644,9 @@ part says "This is the LAST part." Read every part before suggesting. Text CONTA
 "{TRUNCATION_MARKER_PREFIX}" is only part of the real value; read it whole with
 get_template_steps(step_id=..., full_text=True) or get_kickoff_fields.
 
-REQUIRED: 'template_id'. OPTIONAL: 'step_offset', only as a "_truncated" marker names it.""",
+REQUIRED: 'template_id'. OPTIONAL: 'step_offset', only as a "_truncated" marker names it.
+
+""" + PHONE_FIELD_NOTE,
         tags=["templates", "workflow", "analysis", "kickoff", "read-only"],
         annotations=ToolAnnotations(
             title="Suggest kickoff fields",
@@ -1659,8 +1678,9 @@ REQUIRED: 'template_id'. OPTIONAL: 'step_offset', only as a "_truncated" marker 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             template = sdk.templates.get_template(org_id, template_id=template_id)
 
-            # Both are always sent by ChecklistTransformer, so None is an unread
-            # include, never "no kickoff fields" or "no steps" (#1545).
+            # The API always sends the kickoff fields, and the steps when they are
+            # asked for, as they are here. So None is an answer without them,
+            # never "no kickoff fields" or "no steps" (#1545).
             prerun = required_list(template.prerun, f"the kickoff fields of template {template_id}")
             template_steps = required_list(template.steps, f"the steps of template {template_id}")
             existing_prerun = [serialize_dataclass(f) for f in prerun]
@@ -1718,8 +1738,10 @@ REQUIRED: 'template_id'. OPTIONAL: 'step_offset', only as a "_truncated" marker 
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            # Get the template which includes prerun fields
-            template = sdk.templates.get_template(org_id, template_id=template_id)
+            # Every template field but the steps and the tags, which this tool does not use.
+            template = sdk.templates.get_template(
+                org_id, template_id=template_id, with_="prerun"
+            )
             # ChecklistTransformer always sends `prerun`; None means the read did
             # not carry it, and [] there would say "no kickoff fields" (#1545).
             prerun = required_list(template.prerun, f"the kickoff fields of template {template_id}")
@@ -1837,6 +1859,9 @@ DO NOT call get_template just to read its steps. Use this tool instead.""",
             # the raw order drops steps from the MIDDLE of the process and the
             # next page is just as scattered. Sort first; a step with no
             # position sorts last, keeping its original relative order.
+            #
+            # Not query_template_steps: its rows have no form fields and only a
+            # preview of the step's text.
             steps = sorted(
                 sdk.templates.get_template_steps(org_id, template_id),
                 key=lambda st: (
@@ -1996,26 +2021,25 @@ braces, e.g. {"auto_naming": true, "default_process_name_format": "Onboarding, {
 If you are copying or merging existing templates, read auto_naming, default_process_name_format
 and tag_process off the SOURCE templates and carry them across; nothing does that for you.
 
-Safe to call with only the fields you want to change. This tool reads the template
-first and re-sends its existing permissions ('users' and 'groups'), which the API
-would otherwise clear on any update that omits them.
+Safe to call with only the fields you want to change: the rest stay as they are.
 
-To CHANGE who can access the template, pass the FULL replacement list, e.g.
-users=[20059, 20033] or groups=[]: these replace, they do not append. To add or remove one
-member or group and leave everyone else's access alone, use update_template_permissions.
+'users' and 'groups' are who a new process is assigned to. To change them, pass the FULL
+replacement list, e.g. users=[20059, 20033] or groups=[]. To change who can ACCESS the
+template, use update_template_permissions.
+
+'owner_id' goes in a call of its own. The first call returns a preview and changes nothing:
+after the person's yes to it, make the same call with its confirmation_id.
 
 CORRECT usage:
   update_template(template_id="abc123...", template_data={"title": "New Template Name"})
   update_template(template_id="abc123...", template_data={"summary": "Updated", "is_public": True})
-
-
 
 Field variables in HTML: read tallyfy://variable-markup.""",
         tags=["templates", "blueprints", "write", "management", "configuration"],
         annotations=ToolAnnotations(
             title="Update template",
             readOnlyHint=False,
-            # destructiveHint (#1020, per #653's rule): users and groups are full replacement lists, so [] clears every permission,
+            # destructiveHint (#1020, per #653's rule): users and groups are full replacement lists, so [] clears every assignee,
             # and title, summary and guidance overwrite the stored values.
             destructiveHint=True,
             idempotentHint=True,
@@ -2028,6 +2052,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
     def update_template(
         template_id: TemplateId,
         template_data: documented_payload(TemplateUpdateData),
+        confirmation_id: ConfirmationId = None,
     ) -> GenericDict:
         """
         Update a template's metadata and settings.
@@ -2037,13 +2062,21 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             template_data: Dict of fields to update. Allowed keys: title, summary, guidance,
                 icon, alias, webhook, is_public, is_featured, auto_naming, folderize_process,
                 allow_launcher_change_name, is_pinned, default_folder, kickoff_title,
-                kickoff_description, users, groups (REQUIRED - must contain at least one field)
+                kickoff_description, users, groups (REQUIRED - must contain at least one field).
+                Or owner_id, on its own.
+            confirmation_id: With owner_id, the id the preview returned (utils/confirmations.py)
 
         Returns:
-            Updated template object
+            Updated template object. With owner_id and no confirmation_id, the preview instead.
         """
         if not template_data:
             raise ToolError("template_data must include at least one field to update (e.g. title, summary)")
+        owner = None
+        if "owner_id" in template_data:
+            owner = str(template_data["owner_id"])
+            if len(template_data) > 1 or not owner.isdecimal():
+                raise ToolError("Nothing was sent: 'owner_id' is a member's numeric id, and it goes in a call of "
+                                "its own, because the person confirms it first.")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -2055,9 +2088,11 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             #      saveAssignees(Assignees::newFromArray(Arr::only($data, ['users','groups'])))
             #      and AssignableTrait::saveAssignees (app/Models/Concerns/AssignableTrait.php:101-124)
             #      has NO empty-set guard — it detaches whatever is not in the payload.
-            #      So a partial PUT that omits users/groups WIPES the template's
-            #      permissions. Re-sending the current sets makes the diff empty,
-            #      which short-circuits before any detach.
+            #      So a partial PUT that omits users/groups WIPED who the template's
+            #      processes are assigned to, until api-v2 began to keep an omitted key
+            #      (2026-08-29, rule 15 in tool-contract-rules.md). Re-sending the current
+            #      sets is right either way: it makes the diff empty, which
+            #      short-circuits before any detach.
             template_data = dict(template_data)
             needs_current = (
                 "title" not in template_data
@@ -2065,11 +2100,15 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                 or "groups" not in template_data
             )
             if needs_current:
-                current = sdk.templates.get_template(org_id, template_id=template_id)
+                # The title and the two lists come with every read, so this one
+                # asks for no steps.
+                current = sdk.templates.get_template(
+                    org_id, template_id=template_id, with_="prerun"
+                )
                 if not current:
                     raise ToolError(
                         f"Could not read template {template_id} to preserve its existing "
-                        f"permissions, so this partial update was not sent. Retry, or pass "
+                        f"assignees, so this partial update was not sent. Retry, or pass "
                         # The nosec must sit on a line INSIDE the string node, so it
                         # goes at the end of the last literal rather than after the
                         # closing paren -- placed outside, it suppresses nothing and
@@ -2079,12 +2118,12 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                 if "title" not in template_data and getattr(current, "title", None):
                     template_data["title"] = current.title
 
-                # Re-send the CURRENT permissions so the server-side diff is empty.
+                # Re-send the CURRENT lists so the server-side diff is empty.
                 #
                 # Only a positively-read list counts. `getattr(current, "users", None)
                 # or []` would collapse "unknown" and "genuinely empty" into the same
                 # [], and an explicit [] is NOT a safe default here: api-v2 treats a
-                # present key as authoritative, so sending [] CLEARS every permission —
+                # present key as authoritative, so sending [] CLEARS every assignee —
                 # exactly the wipe this block exists to prevent. If we cannot read the
                 # current value we must not guess; fail loudly instead of silently
                 # destroying data.
@@ -2100,6 +2139,15 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                         )
                     template_data[field] = list(value)
 
+            if owner:
+                preview = preview_first(
+                    "update_template", org_id, {"template_id": template_id, "owner_id": owner},
+                    f"Make {_member_named(sdk, org_id, int(owner))} the owner of "
+                    f"{named_template(current.title, template_id)}.",
+                    confirmation_id,
+                )
+                if preview:
+                    return preview
             result = sdk.templates.update_template_metadata(org_id, template_id, **template_data)
             return ToolResult(
                 content=serialize_dataclass(result),
@@ -2461,7 +2509,7 @@ To change one type, use update_template_permissions.""",
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             permissions = _read_template_permissions(sdk, org_id, template_id, changing=False)
             try:
-                content = view(permissions, template_id, _member_and_group_names(sdk, org_id))
+                content = view(permissions, template_id, _holder_names(sdk, org_id, permissions))
             except TallyfyError as e:
                 if not names_refused(e):
                     raise
@@ -2472,15 +2520,15 @@ To change one type, use update_template_permissions.""",
 
     @mcp.tool(
         name="update_template_permissions",
-        description="""Add or remove members or groups on ONE permission type of ONE template, without touching anyone else's access. REQUIRED: template_id and permission (checklist_read, checklist_edit, process_launch, checklist_duplicate or process_read), plus at least one of add_member_ids, remove_member_ids, add_group_ids, remove_group_ids. Member ids come from get_organization_users, group ids from get_groups.
+        description=f"""Add or remove members or groups on ONE permission type of ONE template, without touching anyone else's access. REQUIRED: template_id and permission (checklist_read, checklist_edit, process_launch, checklist_duplicate or process_read), plus at least one of add_member_ids, remove_member_ids, add_group_ids, remove_group_ids. Member ids come from get_organization_users, group ids from get_groups.
 
-It reads the template's permissions, changes only the named type, sends every other type, group and guest back as they were (less anyone who has left the organization; the result names them), and reads the result back. It returns that type before and after, a summary, and notices, which must be passed on to the user. Make one call at a time on a template.
+The first call {FIRST_CALL} That second call changes only the named type, sends every other type, group and guest back as they were (less anyone who has left the organization), and reads the result back. It returns that type before and after, a summary, and notices, which must be passed on to the user. Make one call at a time on a template.
 
 Tallyfy lists a template's creator as the one member of a type held only by groups; sending that back may store a real grant, which matters only with dual versions on, and then the result says so.
 
 Open to everyone: a type that no member or group holds is open to everyone in the organization. A change that would leave a type with nobody is refused, and nothing is sent, unless you pass open_to_everyone=true after the user has confirmed it. Adding the first member or group to an open type limits it to them; administrators, the template's owner and its creator do not need it, except to view or edit with dual versions on. Anyone who may edit or launch may also view. process_read applies to processes launched afterwards.
 
-Many templates at once, such as every template in a folder: list them with get_all_templates(folder=...) and read every page. Check them with get_template_permissions; if the type is open to everyone on any of them, tell the user this run will limit it there and get a yes first. Then call this tool once per template and report each template's summary and any refusal.
+Many templates at once, such as every template in a folder: list them with get_all_templates(folder=...) and read every page. Take five at a time: get a preview for each, ask for one yes to them all, make the second calls, and report each summary and refusal.
 
 A Light member, or someone who cannot edit the template, is refused and nothing changes.""",
         tags=["templates", "permissions", "write"],
@@ -2503,6 +2551,7 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
         add_group_ids: AddPermissionGroupIds = None,
         remove_group_ids: RemovePermissionGroupIds = None,
         open_to_everyone: OpenToEveryone = False,
+        confirmation_id: ConfirmationId = None,
     ) -> GenericDict:
         """
         Change one permission type on a template and leave every other list as it was.
@@ -2519,14 +2568,15 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
             add_group_ids: Group ids to give it
             remove_group_ids: Group ids to take it from
             open_to_everyone: True only when the user confirmed opening it to everyone
+            confirmation_id: The id the preview returned (utils/confirmations.py)
 
         Returns:
-            Notices first when there are any, then the summary, and the type before and after
+            Notices first when there are any, then the summary, and the type before and after.
+            With no confirmation_id, the preview instead.
         """
-        add_members = list(add_member_ids or [])
-        remove_members = list(remove_member_ids or [])
-        add_groups = list(add_group_ids or [])
-        remove_groups = list(remove_group_ids or [])
+        # In one order, so the call that confirms may list the same ids in another.
+        add_members, remove_members = sorted(add_member_ids or []), sorted(remove_member_ids or [])
+        add_groups, remove_groups = sorted(add_group_ids or []), sorted(remove_group_ids or [])
         if not (add_members or remove_members or add_groups or remove_groups):
             raise ToolError(
                 "Nothing was sent: say what to change with add_member_ids, remove_member_ids, "
@@ -2540,8 +2590,8 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk, \
                 one_change_at_a_time(org_id, template_id):
             before = _read_template_permissions(sdk, org_id, template_id, changing=True)
-            names = _with_live_members(
-                sdk, org_id, _member_and_group_names(sdk, org_id), held_member_ids(before) | set(add_members))
+            creator_id, dual_versions, title = _creator_dual_versions_and_title(sdk, org_id, template_id)
+            names = _holder_names(sdk, org_id, before, [*add_members, creator_id], add_groups)
             unknown = [m for m in add_members if m not in names.members] + [
                 g for g in add_groups if g not in names.groups]
             if unknown:
@@ -2550,7 +2600,6 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
                     f"organization. Member ids come from get_organization_users and group ids "
                     f"from get_groups."
                 )
-            creator_id, dual_versions = _creator_and_dual_versions(sdk, org_id, template_id)
             change = plan_change(before, permission, add_members, remove_members, add_groups,
                                  remove_groups, names.members, creator_id, dual_versions)
             if change.creator_unclear:
@@ -2561,6 +2610,15 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
                 raise ToolError(elsewhere_refusal(change, template_id))
             if change.opens and not open_to_everyone:
                 raise ToolError(open_refusal(change, template_id, names))
+            preview = preview_first(
+                "update_template_permissions", org_id,
+                {"template_id": template_id, "permission": permission,
+                 "add_members": add_members, "remove_members": remove_members,
+                 "add_groups": add_groups, "remove_groups": remove_groups, "open_to_everyone": open_to_everyone},
+                planned(change, named_template(title, template_id), names), confirmation_id,
+            )
+            if preview:
+                return preview
 
             try:
                 sdk.templates.update_template_permissions(org_id, template_id, change.payload)
@@ -2594,13 +2652,14 @@ def _read_template_permissions(sdk, org_id: str, template_id: str, changing: boo
     return permissions
 
 
-def _creator_and_dual_versions(sdk, org_id: str, template_id: str) -> tuple[int, bool]:
-    """Who created the template, and whether dual versions are on, where the creator has no pass.
+def _creator_dual_versions_and_title(sdk, org_id: str, template_id: str) -> tuple[int, bool, str | None]:
+    """Who created the template, whether dual versions are on, where the creator has no pass, and its title.
 
-    Not knowing either could drop or store the creator's access unseen, so nothing is sent then.
+    Not knowing either of the first two could drop or store the creator's access unseen, so nothing is sent then.
     """
     try:
-        template = sdk.templates.get_template(org_id, template_id=template_id)
+        # The three fields come with every read, so this one asks for no steps.
+        template = sdk.templates.get_template(org_id, template_id=template_id, with_="prerun")
     except TallyfyError as e:
         raise refusal(e, template_id, changing=True) or e
     if template is None or template.created_by is None or template.dual_version_enabled is None:
@@ -2608,29 +2667,33 @@ def _creator_and_dual_versions(sdk, org_id: str, template_id: str) -> tuple[int,
             f"Tallyfy's answer for template {template_id} did not say who created it or whether "
             f"dual versions are on, so its permissions cannot be changed safely. Nothing was changed."
         )
-    return template.created_by, template.dual_version_enabled
+    return template.created_by, template.dual_version_enabled, template.title
 
 
-def _with_live_members(sdk, org_id: str, names: Names, ids: set[int]) -> Names:
-    """``names`` and any of ``ids`` that only the live member list has.
+def _member_named(sdk, org_id: str, member_id: int) -> str:
+    """A member by name and address, for a preview. By id alone when this login may not read members,
+    because ``update_template`` does not need that right."""
+    try:
+        names = Names.from_rows(members_by_id(sdk, org_id, [member_id]), [])
+        if not names.members:
+            raise ToolError(f"Nothing was changed: {member_id} is not a member of this organization. "
+                            f"Member ids come from get_organization_users.")
+    except TallyfyError as e:
+        if not names_refused(e):
+            raise
+        names = Names(members={}, groups={})
+    return names.with_addresses().phrase([member_id], [])
 
-    api-v2 keeps users-list for 300 seconds, so someone who just joined can be missing from
-    it, and taking them for a former member would drop their access.
+
+def _holder_names(
+    sdk, org_id: str, permissions, members: Iterable[int] = (), groups: Iterable[str] = ()
+) -> Names:
+    """The names of everyone who holds a right on the template, and of ``members`` and ``groups``.
+
+    It asks for these ids alone, and the answer is never cached. So an id that
+    comes back with no name is not a current member or group of the organization.
     """
-    missing = ids - set(names.members)
-    found, page, pages = [], 1, 1
-    while missing and page <= pages:
-        answer = sdk.users.get_organization_users(org_id, page=page, per_page=500)
-        if answer.meta is None or answer.meta.total_pages is None:
-            raise ToolError(
-                "Tallyfy's member list did not say how many pages it has, so who has left the "
-                "organization cannot be known. Nothing was changed."
-            )
-        found += [user for user in answer.data if user.id in missing]
-        page, pages = page + 1, answer.meta.total_pages
-    return names.with_members(found)
-
-
-def _member_and_group_names(sdk, org_id: str) -> Names:
-    """Every member's and group's name, so a result can show names beside ids."""
-    return Names.from_sdk(sdk.users.get_organization_users_list(org_id).data, sdk.groups.get_groups(org_id))
+    return Names.from_rows(
+        members_by_id(sdk, org_id, held_member_ids(permissions).union(members)),
+        groups_by_id(sdk, org_id, held_group_ids(permissions).union(groups)),
+    )

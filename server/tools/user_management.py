@@ -4,6 +4,7 @@ Tools for managing organization users
 """
 
 import logging
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 from fastmcp.exceptions import ToolError
@@ -12,8 +13,10 @@ from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
+from utils.confirmations import FIRST_CALL, preview_first
 from utils.fastmcp_errors import handle_tallyfy_errors
 from utils.fastmcp_types import (
+    ConfirmationId,
     GenericDict,
     InvitationMessage,
     OptionalBool,
@@ -27,13 +30,30 @@ from utils.fastmcp_types import (
     UserRole,
 )
 from utils.pagination import fetch_single_page
-from utils.sdk_client import TallyfySDK
-from utils.sdk_serializer import (
-    serialize_dataclass,
-    serialize_paginated_response,
+from utils.query_lists import (
+    MEMBER_LIST_COLUMNS,
+    MEMBER_SORT,
+    list_in_one_answer,
+    member_list_row,
+    members_by_id,
 )
+from utils.sdk_client import TallyfySDK
+from utils.sdk_serializer import serialize_dataclass
 
 logger = logging.getLogger(__name__)
+
+
+def _who(sdk, org_id: str, user_id: int) -> tuple[str, str]:
+    """A member as a preview names them, name and address, and the role they hold now."""
+    rows = members_by_id(sdk, org_id, [user_id], columns=["name", "email", "role"])
+    if not rows:
+        raise ToolError(
+            f"Nothing was changed: {user_id} is not a member of this organization. "
+            f"Member ids come from get_organization_users."
+        )
+    member = rows[0]
+    who = f"{member.name} ({member.email})" if member.name else str(member.email or user_id)
+    return who, member.role or "not known"
 
 
 def _get_guest(sdk, org_id: str, email: str) -> Dict[str, Any]:
@@ -115,6 +135,21 @@ def _guest_after_write(sdk, org_id: str, email: str) -> Dict[str, Any]:
         return {}
 
 
+def _members_page(sdk, org_id: str, **asked: Any) -> Any:
+    """One page of ``GET users``, with only the id and name of each group.
+
+    The API sends the logo, every member id and every guest email of a group too, once for
+    each member of the page. get_group returns those.
+    """
+    # Not query_users: its rows have no phone, timezone or job description
+    # (tallyfy/api-v2#13536). A standard or light member can read a colleague's
+    # only here, because get_user refuses them.
+    found = sdk.users.get_organization_users(org_id, **asked)
+    for member in found.data:
+        member.groups = [{"id": group.id, "name": group.name} for group in member.groups or []]
+    return found
+
+
 def register_user_management_tools(mcp):
     """Register all user management tools with the MCP server"""
 
@@ -159,7 +194,7 @@ Returns the authenticated user's full profile including numeric 'id', 'email', '
 
     @mcp.tool(
         name="get_organization_users",
-        description="""Get organization members with full profile data. No required parameters.
+        description="""Get organization members with their profile. No required parameters.
 
 USE THIS TOOL when user asks:
 - "Who are the team members?"
@@ -167,7 +202,9 @@ USE THIS TOOL when user asks:
 - "Show me organization members"
 - "Find user by name/email" (then search results for the user)
 
-Returns user data including numeric 'id', 'email', 'first_name', 'last_name'.
+Returns each member's numeric 'id', 'email', 'first_name', 'last_name', 'full_name', 'role',
+'phone', 'timezone', 'job_title', 'job_description', 'team', last visit and who invited or
+disabled them. An empty field is left out.
 Use the returned 'id' field when you need to call get_user_tasks(user_id=...).
 
 SCOPE: returns ALL members regardless of status (active, invited, and disabled),
@@ -177,8 +214,9 @@ when the user wants only active people. Guests are not members and are never
 returned here. This total will normally be LARGER than the 'users_count'
 reported by get_organization, which counts active members only.
 
-Optional: Set with_groups=true to include group membership information.
-PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for subsequent pages. meta.total_pages shows how many pages exist.""",
+Optional: Set with_groups=true to add the 'id' and 'name' of each group a member is in.
+PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for subsequent pages. meta.total_pages shows how many pages exist.
+The members are not sorted by name. To be sure that you read everyone, count the different ids against meta.total.""",
         tags={"users", "organization", "read-only"},
         annotations=ToolAnnotations(
             title="Get organization users",
@@ -202,7 +240,7 @@ PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for subsequent
         counts active members only.
 
         Args:
-            with_groups: Include user groups data (default: False)
+            with_groups: Add the id and name of each member's groups (default: False)
             page: Page number to fetch (default: 1)
 
         Returns:
@@ -213,17 +251,19 @@ PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for subsequent
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             return ToolResult(
                 content=fetch_single_page(
-                    sdk.users.get_organization_users,
+                    partial(_members_page, sdk),
                     org_id,
-                    page=page, page_offset=page_offset or 0,
+                    page=page or 1, page_offset=page_offset or 0,
                     with_groups=with_groups,
+                    # A member's last IP address answers no question about the team.
+                    compact_fields=["last_known_ip"],
                 ),
                 structured_content=None
             )
 
     @mcp.tool(
         name="get_organization_users_list",
-        description="Get all organization members with minimal profile data for listing. Returns data with pagination metadata.",
+        description="Get the organization's members in one answer, sorted by name, with only 'id', 'name', 'email', 'role', 'status', 'type' and picture. 'count' is how many there are in all, or null when Tallyfy could not count them. A long list stops when the answer is full and says so in '_truncated': get_organization_users pages through all of them, in another order, so start at its page 1.",
         tags={"users", "organization", "read-only", "minimal"},
         annotations=ToolAnnotations(
             title="Get organization users list",
@@ -238,23 +278,29 @@ PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for subsequent
     @handle_tallyfy_errors("get organization users list")
     def get_organization_users_list() -> GenericDict:
         """
-        Get all organization members with minimal data for listing.
+        Get organization members with minimal data, as many as one answer holds.
 
         Returns:
-            Dict with 'data' (list of users) and 'meta' (pagination info)
+            Dict with 'data' (list of users), 'count' (how many there are in all)
+            and, when 'data' does not hold every one, '_truncated'
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            # SDK returns UsersList with .data and .meta attributes
-            users_list = sdk.users.get_organization_users_list(org_id)
             return ToolResult(
-                content=serialize_paginated_response(users_list),
+                content=list_in_one_answer(
+                    partial(sdk.query_users, org_id),
+                    columns=MEMBER_LIST_COLUMNS,
+                    row=member_list_row,
+                    sort=MEMBER_SORT,
+                    label="members",
+                    pager="get_organization_users",
+                ),
                 structured_content=None
             )
 
     @mcp.tool(
         name="invite_user_to_organization",
-        description="""Invite a new member to the organization.
+        description=f"""Invite a new member to the organization.
 
 MANDATORY - ALL THREE required:
 1. 'email' - Valid email address
@@ -270,6 +316,7 @@ WRONG usage (will fail):
 - invite_user_to_organization(first_name="John", last_name="Doe") - NO! Missing email
 
 Optional: 'role' (light/standard/admin, defaults to 'light'), 'message' (custom invitation text).
+With role="admin" the first call {FIRST_CALL}
 If user doesn't provide all required info, ASK them before calling this tool.""",
         tags={"users", "organization", "invite", "write"},
         annotations=ToolAnnotations(
@@ -291,6 +338,7 @@ If user doesn't provide all required info, ASK them before calling this tool."""
         last_name: UserName,
         role: UserRole = "light",
         message: InvitationMessage = None,
+        confirmation_id: ConfirmationId = None,
     ) -> Optional[GenericDict]:
         """
         Invite a member to your organization.
@@ -301,11 +349,23 @@ If user doesn't provide all required info, ASK them before calling this tool."""
             last_name: Last name of the user (REQUIRED - must not be empty)
             role: User role - 'light', 'standard', or 'admin' (default: 'light')
             message: Custom invitation message (optional, max 5000 characters)
+            confirmation_id: For role 'admin', the id the preview returned (utils/confirmations.py)
 
         Returns:
-            Dict with user data for the invited user, or None if invitation failed
+            Dict with user data for the invited user, or None if invitation failed.
+            For role 'admin' with no confirmation_id, the preview instead.
         """
         api_key, org_id = get_authenticated_credentials()
+        if role == "admin":
+            preview = preview_first(
+                "invite_user_to_organization", org_id,
+                {"email": email, "first_name": first_name, "last_name": last_name, "role": role, "message": message},
+                f"Invite {first_name} {last_name} ({email}) to this organization as an administrator."
+                + (f' The invitation says: "{message}"' if message else ""),
+                confirmation_id,
+            )
+            if preview:
+                return preview
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             user = sdk.users.invite_user_to_organization(
                 org_id, email, first_name, last_name, role, message
@@ -635,7 +695,10 @@ CORRECT usage:
 
     @mcp.tool(
         name="change_user_role",
-        description="Change a user's role in the organization. REQUIRED: 'user_id' (positive integer) and 'role' ('light', 'standard', or 'admin').",
+        description=(
+            "Change a user's role in the organization. REQUIRED: 'user_id' (positive integer) and 'role' "
+            f"('light', 'standard', or 'admin'). With role='admin' the first call {FIRST_CALL}"
+        ),
         tags={"users", "admin"},
         annotations=ToolAnnotations(
             title="Change user role",
@@ -650,19 +713,31 @@ CORRECT usage:
     )
     @track_tool_execution("change_user_role")
     @handle_tallyfy_errors("change user role")
-    def change_user_role(user_id: UserId, role: UserRole) -> GenericDict:
+    def change_user_role(
+        user_id: UserId, role: UserRole, confirmation_id: ConfirmationId = None
+    ) -> GenericDict:
         """
         Change a user's role in the organization.
 
         Args:
             user_id: Numeric user ID (REQUIRED)
             role: New role ('light', 'standard', or 'admin') (REQUIRED)
+            confirmation_id: For role 'admin', the id the preview returned (utils/confirmations.py)
 
         Returns:
-            Updated user object
+            Updated user object. For role 'admin' with no confirmation_id, the preview instead.
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            if role == "admin":
+                who, now = _who(sdk, org_id, user_id)
+                preview = preview_first(
+                    "change_user_role", org_id, {"user_id": user_id, "role": role},
+                    f"Make {who} an administrator of this organization. Their role now is {now}.",
+                    confirmation_id,
+                )
+                if preview:
+                    return preview
             user = sdk.users.change_user_role(org_id, user_id, role)
             return ToolResult(
                 content=serialize_dataclass(user) if user else {},
@@ -704,12 +779,16 @@ CORRECT usage:
 
     @mcp.tool(
         name="enable_user",
-        description="Re-enable a disabled user account. REQUIRED: 'user_id' (positive integer).",
+        description=(
+            "Re-enable a disabled user account. REQUIRED: 'user_id' (positive integer). "
+            f"The first call {FIRST_CALL}"
+        ),
         tags={"users", "admin"},
         annotations=ToolAnnotations(
             title="Enable user",
             readOnlyHint=False,
-            destructiveHint=False,
+            # destructiveHint (#1948): it can give administrator rights back.
+            destructiveHint=True,
             idempotentHint=True,
             openWorldHint=True,
         ),
@@ -717,18 +796,27 @@ CORRECT usage:
     )
     @track_tool_execution("enable_user")
     @handle_tallyfy_errors("enable user")
-    def enable_user(user_id: UserId) -> GenericDict:
+    def enable_user(user_id: UserId, confirmation_id: ConfirmationId = None) -> GenericDict:
         """
         Re-enable a disabled user account.
 
         Args:
             user_id: Numeric user ID (REQUIRED)
+            confirmation_id: The id the preview returned (utils/confirmations.py)
 
         Returns:
-            Updated user object with enabled status
+            Updated user object with enabled status. With no confirmation_id, the preview instead.
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            who, role = _who(sdk, org_id, user_id)
+            preview = preview_first(
+                "enable_user", org_id, {"user_id": user_id},
+                f"Enable {who} again, so they can sign in to this organization. Their role is {role}.",
+                confirmation_id,
+            )
+            if preview:
+                return preview
             user = sdk.users.enable_user(org_id, user_id)
             return ToolResult(
                 content=serialize_dataclass(user) if user else {},

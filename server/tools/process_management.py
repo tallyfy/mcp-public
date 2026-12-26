@@ -50,6 +50,8 @@ from utils.guest_assignment import (
 )
 from utils.kickoff_encoding import normalize_keyed_payload
 from utils.pagination import fetch_single_page
+from utils.query_engine import member_id
+from utils.query_lists import find_members
 from utils.sdk_client import TallyfySDK
 from utils.sdk_serializer import serialize_dataclass
 
@@ -130,7 +132,8 @@ and type. For everything about one process, call get_process. with_data or
 form_fields_values returns the full records with what they name.
 
 PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. to retrieve subsequent pages.
-meta.total_pages shows how many pages exist. meta.total shows the real count.""",
+meta.total_pages shows how many pages exist. meta.total shows the real count.
+A page far down the list takes longer, so narrow a long list with a filter, or use search_for_processes.""",
         tags={"processes", "workflow", "runs", "read-only"},
         annotations=ToolAnnotations(
             title="Get organization runs",
@@ -232,6 +235,8 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
                 page_offset=page_offset or 0,
                 compact_fields=["prerun"],
             )
+            # The classic list stays: runs_query names the filters the engine
+            # cannot express, and it is the fallback when the engine cannot answer.
             classic = partial(
                 fetch_single_page,
                 sdk.tasks.get_organization_runs,
@@ -399,6 +404,7 @@ WRONG:
                 # One extra GET, and only when guests were actually supplied.
                 # The steps carry both the ids every entry must name and the
                 # assignees each entry has to re-send.
+                # Not query_template_steps: its rows leave out each step's guest settings.
                 tasks = build_guest_task_overrides(
                     sdk.templates.get_template_steps(org_id, template_id),
                     guest_emails,
@@ -418,7 +424,9 @@ WRONG:
             prerun = coerce_field_values_safely(
                 prerun,
                 lambda: getattr(
-                    sdk.templates.get_template(org_id, template_id=template_id),
+                    sdk.templates.get_template(
+                        org_id, template_id=template_id, with_="prerun"
+                    ),
                     "prerun",
                     None,
                 ),
@@ -817,19 +825,12 @@ def _read_job_to_change(sdk, org_id: str, job_id: int) -> RecurringJob:
 def _member_by_email(sdk, org_id: str, email: str) -> Dict[str, Any]:
     """The organization member with this email, as ``{id, full_name, email}``.
 
-    The same SDK call resolve_user_ids in task_management.py makes. A guest is
-    never in this list, and a guest cannot own a scheduled job, so an email that
-    matches no member is refused here, before anything is sent.
+    Only that member is asked for, as resolve_user_ids in task_management.py
+    does. A guest is never a member, and a guest cannot own a scheduled job, so
+    an email that matches no member is refused here, before anything is sent.
     """
-    # An unreadable list raises in the SDK, so an empty one really has no members.
-    users = sdk.users.get_organization_users_list(org_id).data
-    wanted = email.strip().lower()
-    for user in users:
-        if (getattr(user, "email", None) or "").strip().lower() == wanted:
-            full_name = getattr(user, "full_name", None) or " ".join(
-                part for part in (getattr(user, "first_name", None), getattr(user, "last_name", None)) if part
-            )
-            return {"id": user.id, "full_name": full_name or None, "email": user.email}
+    for member in find_members(sdk, org_id, emails=[email]):
+        return {"id": member_id(member.id), "full_name": member.name, "email": member.email}
     raise ToolError(
         f"No member of this organization has the email {email!r}, so nothing was changed. "
         "A scheduled job's owner must be a member, not a guest. get_organization_users "
@@ -1182,7 +1183,9 @@ WRONG:
                 data["prerun"] = coerce_field_values_safely(
                     kickoff,
                     lambda: getattr(
-                        sdk.templates.get_template(org_id, template_id=template_id),
+                        sdk.templates.get_template(
+                            org_id, template_id=template_id, with_="prerun"
+                        ),
                         "prerun",
                         None,
                     ),

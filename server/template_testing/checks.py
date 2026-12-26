@@ -9,8 +9,9 @@ Every function here is pure: it reads accumulated evidence and returns findings.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from template_testing.document import (
     CONDITIONABLE_CAPTURE,
@@ -27,15 +28,17 @@ from template_testing.findings import (
     CONFIDENCE_SAMPLED,
     Finding,
 )
+from template_testing.order import ORDER
 from template_testing.references import orphaned_reference_ids
 from template_testing.walk import Assignment, Component
 
-# Spec check 3, extending _CONTRADICTORY_VERBS in automation.py:1130-1134.
-CONTRADICTORY_VERBS = (
-    frozenset({"show", "hide"}),
-    frozenset({"assign", "clear_assignees"}),
-    frozenset({"assign", "unassign"}),
-    frozenset({"assign_only", "assign"}),
+# For a step that the walk found hidden, when the engine cannot rule out that another
+# order leaves it there.
+IN_THE_ORDER_LISTED = "if everything runs in the order listed"
+ANOTHER_ORDER = (
+    "Another order may leave it there. An automation cannot hide a step that is "
+    "already completed, and two automations that run on the same completion have no "
+    "fixed order."
 )
 
 
@@ -46,9 +49,14 @@ class ConflictObservation:
     target_step_id: str
     verb_a: str
     verb_b: str
-    order_free: bool
+    # Two walks of the same answers were made, and each automation ran last in one.
+    either_can_win: bool
+    # Nobody showed that, and nobody ruled it out.
+    may_turn_round: bool
     winner: str
     witness: Assignment
+    # The second walk was looked for, and not everywhere (conflicts.MOST_GROUPS_TRIED).
+    search_was_cut: bool = False
 
 
 @dataclass
@@ -58,17 +66,60 @@ class ComponentEvidence:
     component: Component
     truncated: bool = False
     assignments_walked: int = 0
-    shown: Set[str] = field(default_factory=set)
+    # Steps that were visible at some moment after launch, on some path in some order.
+    can_be_seen: Set[str] = field(default_factory=set)
+    # step -> on how many paths it is there at the end, in the order the template
+    # lists, and on how many it can be there or gone in some order
+    present_on: Counter[str] = field(default_factory=Counter)
+    can_be_there_on: Counter[str] = field(default_factory=Counter)
+    can_be_gone_on: Counter[str] = field(default_factory=Counter)
+    # automations that fired, and changed something, in the order the template lists
     applicable: Set[str] = field(default_factory=set)
     effective: Set[str] = field(default_factory=set)
+    # the same two in any order
+    can_fire: Set[str] = field(default_factory=set)
+    can_change: Set[str] = field(default_factory=set)
+    # automations with an action on a step that was already completed, in the order listed
+    found_completed: Set[str] = field(default_factory=set)
     unassigned_witness: Dict[str, Assignment] = field(default_factory=dict)
     stalled_witness: Dict[str, Assignment] = field(default_factory=dict)
-    conflicts: Dict[Tuple[str, str, str], ConflictObservation] = field(default_factory=dict)
+    # (the two automations, the step they both act on) -> what was seen of them
+    conflicts: Dict[Tuple[FrozenSet[str], str], ConflictObservation] = field(default_factory=dict)
     # (dependent_step, anchor_step) -> witness on which the anchor did not resolve
     anchor_unresolved: Dict[Tuple[str, str], Assignment] = field(default_factory=dict)
-    anchor_eligible: Dict[Tuple[str, str], int] = field(default_factory=dict)
-    anchor_unresolved_count: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    # the pairs whose anchor can be completed, on some path in some order
+    anchor_can_resolve: Set[Tuple[str, str]] = field(default_factory=set)
+    # Steps this component's automations show or hide.
     visibility_targets: Set[str] = field(default_factory=set)
+    # Steps that no automation outside this walk changes, so it can answer for them.
+    settles: Set[str] = field(default_factory=set)
+    # Steps that it shows or hides, and can say of whether they are there at the end.
+    settles_place: Set[str] = field(default_factory=set)
+
+    def can_say_where(self, step_id: str) -> bool:
+        """Whether this walk alone can tell if a step is there at the end.
+
+        A step that nobody ever sees, in any order, needs no other walk. What the others
+        change is who is on it, or whether it is reopened, and neither makes it appear.
+        """
+        never_seen = step_id in self.visibility_targets and step_id not in self.can_be_seen
+        return never_seen or step_id in self.settles_place
+
+
+def walk_that_settles(
+    evidence: List[ComponentEvidence], step_id: str
+) -> Optional[ComponentEvidence]:
+    """The walk that says whether this step is there at the end.
+
+    A complete one, if any. Of two samples, the one that found the step there, because
+    a path that leaves it there is enough. None when no live automation shows or hides it.
+    """
+
+    def rank(walk: ComponentEvidence) -> Tuple[bool, bool, int]:
+        nowhere = not walk.present_on[step_id]
+        return walk.truncated, nowhere, len(walk.component.automation_ids)
+
+    return min((e for e in evidence if e.can_say_where(step_id)), key=rank, default=None)
 
 
 def _confidence(truncated: bool) -> str:
@@ -109,10 +160,14 @@ def _rule_label(rule: AutomationDef) -> str:
 def check_unreachable_step(
     doc: TemplateDoc,
     evidence: List[ComponentEvidence],
-    shown_anywhere: Set[str],
     pinned: bool = False,
 ) -> List[Finding]:
     """A step no path can reach (spec check 1). This is the customer's incident.
+
+    A step qualifies when no path leaves it there, with the steps completed in the
+    order the template lists. Two kinds do (tallyfy/mcp#1960). One is never there in
+    any order, and it "can never appear". People do see the other for a while, and
+    in another order it may stay, so its wording says which order was walked.
 
     ``pinned`` says the caller narrowed the answer domains before walking, which
     ``run_scenario`` does. **The walk is then exhaustive over a SUBSET, and saying
@@ -126,77 +181,122 @@ def check_unreachable_step(
     exhaustive for the pinned walk. The claim is wrong about SCOPE, not about
     certainty, so the wording is what has to change.
 
-    Does NOT fire when the step is not visibility/show-targeted at all. Such a
-    step starts VISIBLE and can never be unreachable, and firing here would be the
-    single most damaging false positive available, because it would flag most
-    steps in most templates.
+    Does NOT fire when no visibility action targets the step at all. Such a step
+    starts VISIBLE and stays that way, and firing here would be the single most
+    damaging false positive available, because it would flag most steps in most
+    templates.
     """
     findings: List[Finding] = []
+    hidden_at_launch = doc.hidden_at_launch()
     # A show action can point at a step that has been deleted. Check 6 reports that
     # dangling reference; telling the reader a step that does not exist "can never
     # appear" is a second, phantom finding about nothing, so only real steps count.
-    hidden = doc.hidden_at_launch() & doc.step_ids
-    for step_id in sorted(hidden, key=lambda s: (doc.step(s).position if doc.step(s) else 0)):
-        if step_id in shown_anywhere:
+    targeted = hidden_at_launch.union(*(e.visibility_targets for e in evidence))
+    needs_an_archived_one = doc.shown_only_by_an_archived_automation()
+    for step in doc.steps:
+        if step.id not in targeted:
             continue
-        affecting = [e for e in evidence if step_id in e.visibility_targets]
-        truncated = any(e.truncated for e in affecting) or not affecting
-        show_rules = [
+        walk = walk_that_settles(evidence, step.id)
+        if walk is not None and walk.present_on[step.id]:
+            continue
+        # Every walk that shows or hides the step runs all the automations that do, so
+        # one path on which people see it is enough.
+        seen = any(
+            step.id in e.can_be_seen for e in evidence if step.id in e.visibility_targets
+        )
+        rule_ids = [
             auto.id
             for auto in doc.automations
             if not auto.archived_at
             and any(
-                a.action_type == "visibility"
-                and a.action_verb == "show"
-                and a.target_step_id == step_id
+                a.action_type == "visibility" and a.target_step_id == step.id
                 for a in auto.actions
             )
         ]
-        label = _step_label(doc, step_id)
-        walked = sum(e.assignments_walked for e in affecting)
-        if truncated:
-            title = f"Nobody reached {label} in the paths tested"
-            detail = (
-                f"{_lead(label)} is hidden when a process starts, because an "
-                f"automation targets it with a show action. It did not appear in any "
-                f"of the {walked} paths tested. This template was too large to walk "
-                f"exhaustively, so this is what the sample found rather than a "
-                f"statement about every path."
+        label = _step_label(doc, step.id)
+        if step.id in hidden_at_launch and seen:
+            how = "starts out hidden, and in the order listed no automation leaves it showing"
+        elif step.id in hidden_at_launch:
+            how = (
+                "is hidden when a process starts, because an automation targets it "
+                "with a show action"
             )
-        elif pinned:
-            title = f"{_lead(label)} does not appear on these answers"
-            detail = (
-                f"{_lead(label)} is hidden when a process starts, because an "
-                f"automation targets it with a show action. Nothing shows it on the "
-                f"answers you pinned. Other answers may well show it: this run only "
-                f"looked at the ones you gave. Run the plain template test to find out "
-                f"whether any answer can reach it."
+        elif seen:
+            how = "starts out visible, and an automation hides it"
+        else:
+            how = "is hidden as soon as a process starts, because an automation hides it"
+
+        # No walk is needed to see that every automation that shows the step is archived.
+        # Whether api-v2 still runs those is not known, so nobody can say "never" here.
+        archived = step.id in needs_an_archived_one
+        proved = archived or (walk is not None and not walk.truncated)
+        if archived:
+            title = f"Only an archived automation shows {label}"
+            scope = "No automation that is switched on shows it."
+        elif not proved:
+            walked = walk.assignments_walked if walk is not None else 0
+            title = (
+                f"{_lead(label)} ended up hidden in the paths tested"
+                if seen
+                else f"Nobody reached {label} in the paths tested"
+            )
+            scope = (
+                f"It was not visible at the end of any of the {walked} paths "
+                f"tested. This template could not be walked exhaustively, so this is what "
+                f"the sample found rather than a statement about every path."
             )
         else:
-            title = f"{_lead(label)} can never appear"
-            detail = (
-                f"{_lead(label)} is hidden when a process starts, because an "
-                f"automation targets it with a show action. No automation in this template "
-                f"ever satisfies that show, on any answer anybody could give. On "
-                f"current settings nobody will ever see this step."
+            title, scope = _where_nobody_finds_it(
+                _lead(label), seen, bool(walk.can_be_there_on[step.id]), pinned
             )
         findings.append(
             Finding(
                 check="unreachable_step",
-                # A pinned run cannot say a step is unreachable, only that these
-                # answers did not reach it, so it must not carry the severity of
-                # the incident this check was built for.
-                severity="medium" if (pinned and not truncated) else "high",
-                confidence=_confidence(truncated),
+                # High is the severity of the incident this check was built for: every
+                # path was walked, and nobody sees the step on any of them. A sample
+                # does not prove that, a pinned run only looks at the answers it was
+                # given, and a step people see for a while is not that incident.
+                severity="medium" if archived or not proved or seen or pinned else "high",
+                confidence=_confidence(not proved),
                 title=title,
-                detail=detail,
-                step_ids=[step_id],
-                rule_ids=show_rules,
+                detail=f"{_lead(label)} {how}. {scope}",
+                step_ids=[step.id],
+                rule_ids=rule_ids,
                 witness=None,
                 recommended_action="review",
             )
         )
     return findings
+
+
+def _where_nobody_finds_it(
+    label: str, seen: bool, another_order_may: bool, pinned: bool
+) -> Tuple[str, str]:
+    """The title and the claim for a step that every path walked leaves hidden."""
+    if not seen and pinned:
+        title = f"{label} does not appear on these answers"
+        scope = "Nothing leaves it showing on the answers you pinned."
+    elif not seen:
+        title = f"{label} can never appear"
+        scope = (
+            "Nothing in this template leaves it showing, on any answer anybody could "
+            "give. On current settings nobody will ever see this step."
+        )
+    else:
+        title = f"{label} is hidden on {'these answers' if pinned else 'every answer'}"
+        scope = "" if pinned else "That happens on any answer anybody could give. "
+        if another_order_may:
+            title += f" {IN_THE_ORDER_LISTED}"
+            scope += ANOTHER_ORDER
+        else:
+            scope += "It is hidden in whatever order the steps are completed."
+    if pinned:
+        scope += (
+            " Other answers may well leave it showing: this run only looked at the "
+            "ones you gave. Run the plain template test to find out whether any "
+            "answer can reach it."
+        )
+    return title, scope
 
 
 # ---------------------------------------------------------------------------
@@ -215,21 +315,23 @@ def check_inert_rule(
     ``never_applicable`` would imply the walk proved something it never ran.
     """
     findings: List[Finding] = []
-    by_rule = {rid: e for e in evidence for rid in e.component.automation_ids}
     for rule in doc.automations:
-        if rule.archived_at or rule.is_empty_rule:
+        if rule.archived_at or rule.is_empty_rule or rule.waits_for_an_unknown_event:
             continue
-        ev = by_rule.get(rule.id)
-        if ev is None:
+        walks = [e for e in evidence if rule.id in e.component.automation_ids]
+        if not walks:
             continue
+        # The first is its own component, which runs all that decides whether it
+        # fires. What it changes can need a walk that a second component is in.
+        ev = walks[0]
         label = _rule_label(rule)
-        if rule.id not in ev.applicable:
+        if rule.id not in ev.can_fire:
             if ev.truncated:
                 title = f"Automation {label} did not fire in the paths tested"
                 detail = (
                     f"Automation {label} did not become applicable in any of the "
                     f"{ev.assignments_walked} paths tested. This part of the template "
-                    f"was too large to walk exhaustively, so this is what the sample "
+                    f"could not be walked exhaustively, so this is what the sample "
                     f"found rather than a statement about every path."
                 )
             else:
@@ -253,33 +355,36 @@ def check_inert_rule(
             )
             continue
 
-        if rule.id in ev.effective:
+        if rule.id not in ev.applicable:
+            # It fires, and only in another order.
             continue
+        if any(rule.id in e.effective | e.can_change for e in walks):
+            continue
+        truncated = any(e.truncated for e in walks)
+        too_late = any(rule.id in e.found_completed for e in walks)
         # An emit_webhook, or an escalation comment that emails people
         # (tallyfy/mcp#1740), has a side effect this engine cannot see, so a
         # rule carrying one is never `no_effect`.
         if any(a.acts_outside_the_steps for a in rule.actions):
             continue
-        if ev.truncated:
+        if truncated:
             title = f"Automation {label} changed nothing in the paths tested"
             detail = (
-                f"Automation {label} fired, and on every path tested each of its actions "
-                f"was already true, so nothing changed. This part of the template was "
-                f"too large to walk exhaustively."
+                f"Automation {label} fired, and on every path tested "
+                f"{_why_nothing_changes(too_late)} This part of the template "
+                f"could not be walked exhaustively."
             )
         else:
             title = f"Automation {label} fires but changes nothing"
             detail = (
-                f"Automation {label} does become applicable, and every time it does, each of "
-                f"its actions is already true, so applying it changes nothing. Showing "
-                f"a step that is already visible, or hiding one that is already hidden, "
-                f"does nothing at all."
+                f"Automation {label} does become applicable, and every time it does, "
+                f"{_why_nothing_changes(too_late)}"
             )
         findings.append(
             Finding(
                 check="inert_rule",
                 severity="low",
-                confidence=_confidence(ev.truncated),
+                confidence=_confidence(truncated),
                 title=title,
                 detail=detail,
                 step_ids=sorted({a.target_step_id for a in rule.actions if a.target_step_id}),
@@ -289,6 +394,21 @@ def check_inert_rule(
             )
         )
     return findings
+
+
+def _why_nothing_changes(too_late: bool) -> str:
+    """Why an automation that fires has no effect. ``too_late`` when a step was completed."""
+    if too_late:
+        return (
+            "it acts on a step that is already completed, or that is already the way the "
+            "automation wants it. An automation does nothing to a completed step, and that "
+            "includes the step whose completion sets it off."
+        )
+    return (
+        "each of its actions is already true, so applying it changes nothing. Showing "
+        "a step that is already visible, or hiding one that is already hidden, "
+        "does nothing at all."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -301,16 +421,22 @@ def check_conflicting_rules(
 ) -> List[Finding]:
     """Two rules fighting over the same step (spec check 3).
 
-    ``ordered_override`` is the lower-severity half: the two are deterministically
-    ordered by the event sequence, so one always wins. Silently picking a winner
-    and calling it a conflict is wrong; silently picking a winner and saying
-    nothing is worse.
+    ``conflicting_rules`` is high, and only for a pair the walk made both ways: on the
+    same answers, each of the two ran last in one order. ``ordered_override`` is the
+    rest. It says which of them ran last in the order listed, and it says that another
+    order may turn that round unless the engine ruled it out. Silently picking a winner
+    and calling it a conflict is wrong; silently picking a winner and saying nothing is
+    worse (tallyfy/mcp#1960).
     """
     findings: List[Finding] = []
+    reported: Set[Tuple[FrozenSet[str], str]] = set()
     for ev in evidence:
-        for obs in ev.conflicts.values():
+        for key, obs in ev.conflicts.items():
+            if key in reported:
+                continue
+            reported.add(key)
             label = _step_label(doc, obs.target_step_id)
-            if obs.order_free:
+            if obs.either_can_win:
                 findings.append(
                     Finding(
                         check="conflicting_rules",
@@ -320,9 +446,8 @@ def check_conflicting_rules(
                         detail=(
                             f"On one set of answers both automations apply to {label}, one "
                             f"with '{obs.verb_a}' and one with '{obs.verb_b}'. Which one "
-                            f"wins depends on the order the earlier steps happen to be "
-                            f"completed in, so the same answers can produce different "
-                            f"outcomes on different runs."
+                            f"wins depends on {ORDER}, so the same answers can produce "
+                            f"different outcomes on different runs."
                         ),
                         step_ids=[obs.target_step_id],
                         rule_ids=[obs.rule_a, obs.rule_b],
@@ -331,17 +456,23 @@ def check_conflicting_rules(
                     )
                 )
             else:
+                other_order = (
+                    " Another order may turn that round, and an automation changes nothing "
+                    "on a step that somebody has already completed."
+                    if obs.may_turn_round
+                    else ""
+                )
                 findings.append(
                     Finding(
                         check="ordered_override",
                         severity="medium",
-                        confidence=_confidence(ev.truncated),
-                        title=f"One automation always overrides another on {label}",
+                        confidence=_confidence(ev.truncated or obs.search_was_cut),
+                        title=f"One automation overrides another on {label}",
                         detail=(
                             f"On one set of answers both automations apply to {label}, one "
-                            f"with '{obs.verb_a}' and one with '{obs.verb_b}'. The order "
-                            f"is fixed, so automation {obs.winner} always wins and the other "
-                            f"never has any visible effect here."
+                            f"with '{obs.verb_a}' and one with '{obs.verb_b}'. With the "
+                            f"steps completed in the order listed, automation {obs.winner} "
+                            f"runs last, so it decides.{other_order}"
                         ),
                         step_ids=[obs.target_step_id],
                         rule_ids=[obs.rule_a, obs.rule_b],
@@ -552,25 +683,18 @@ def check_orphaned_deadline_anchor(
     anchor through ``timelineID()``.
     """
     findings: List[Finding] = []
-    totals: Dict[Tuple[str, str], List[int]] = {}
     witnesses: Dict[Tuple[str, str], Tuple[ComponentEvidence, Assignment]] = {}
     for ev in evidence:
-        for pair, eligible in ev.anchor_eligible.items():
-            bucket = totals.setdefault(pair, [0, 0])
-            bucket[0] += eligible
-            bucket[1] += ev.anchor_unresolved_count.get(pair, 0)
-            if pair in ev.anchor_unresolved:
-                witnesses.setdefault(pair, (ev, ev.anchor_unresolved[pair]))
+        for pair, unresolved_on in ev.anchor_unresolved.items():
+            witnesses.setdefault(pair, (ev, unresolved_on))
 
     for pair in sorted(witnesses, key=lambda p: (doc.step(p[0]).position if doc.step(p[0]) else 0)):
         dependent, anchor = pair
         ev, witness = witnesses[pair]
-        eligible, unresolved = totals.get(pair, (0, 0))
+        can_resolve = any(pair in e.anchor_can_resolve for e in evidence)
         # `not pinned` for the reason in the docstring: a pinned walk sees a
         # subset of answers, so it cannot license "on any path".
-        always = (
-            eligible > 0 and unresolved == eligible and not ev.truncated and not pinned
-        )
+        always = not can_resolve and not ev.truncated and not pinned
         severity = "high" if always else "medium"
         b_label = _step_label(doc, dependent)
         a_label = _step_label(doc, anchor)

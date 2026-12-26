@@ -57,18 +57,19 @@ text stays in the system face.
 The preload starts the upright file's fetch early and blocks nothing; the italic file is not
 preloaded, because only one page sets two italic words.
 
-Inter Tight, the heading face, is not on that host yet. So ``HEADING_FONT_URL`` is empty, no
-heading font file is fetched, and headings fall back to Inter at the same weight and tracking.
-When the shared host serves Inter Tight, set ``HEADING_FONT_URL`` to that file; the tests read
-the constant rather than an expected value, so that one line is the whole change.
+Inter Tight, the heading face, comes from the same host: ``HEADING_FONT_URL`` names its upright
+latin file, and the page declares it itself, as it does Inter's. It is not preloaded, so a heading
+can show in Inter for a moment before its own face arrives. It has no italic, because no heading is
+set in italics. If the constant is ever emptied, no heading font file is fetched and headings fall
+back to Inter at the same weight and tracking.
 
 Nothing in this module may hold an upper-case name in braces, such as a word like ENDPOINT
 wrapped in curly braces. The landing page tests discover the template's placeholders with that
 pattern, and every one they find must be substituted.
 """
 
-# The heading face's file. Empty until tallyfy.com/fonts/v1/ serves Inter Tight; see above.
-HEADING_FONT_URL = ""
+# Inter Tight's upright latin file, from the shared copy at tallyfy.com/fonts/v1/; see above.
+HEADING_FONT_URL = "https://tallyfy.com/fonts/v1/inter-tight-latin-wght-normal.woff2"
 
 # Inter's latin files, upright and italic, from the shared copy at tallyfy.com/fonts/v1/. The
 # shared stylesheet names the family "Inter", and so does BODY_FONT_FACE below.
@@ -366,7 +367,7 @@ def font_links() -> str:
 
 
 def heading_font_face() -> str:
-    """The heading face's declaration, or nothing while it has no shared file."""
+    """The heading face's declaration, or nothing when HEADING_FONT_URL is empty."""
     if not HEADING_FONT_URL:
         return ""
     return (

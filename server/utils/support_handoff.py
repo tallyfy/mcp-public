@@ -3,14 +3,16 @@
 The ``send_to_support`` tool in ``tools/user_interaction.py`` works in two
 calls. The first checks the summary and answers with the exact text and a
 confirmation id. The second sends, and only with that id and the same text.
-This module holds the parts that need no MCP framework:
+This module holds everything but the tool itself:
 
 * ``summary_problem``: the length cap, and no card number, password or key.
-* ``SupportDesk``: the confirmation ids and the limits (one send an hour and
+* ``SupportDesk``: the confirmation ids, which are those of
+  ``utils.confirmations``, and the limits (one send an hour and
   three a day per person, the same text never twice in a day, and
   ``SENDS_PER_DAY_ALL`` a day for the whole server).
 * ``send_ticket``: one POST to the ``api-support`` Worker's ``/v1/tickets``,
-  the route the support beacon uses. It sends nothing until
+  the route the support beacon uses, as the Worker's system caller
+  ``tallyfy-mcp`` (``Authorization: System``). It sends nothing until
   ``SUPPORT_SEND_ENABLED`` is on and ``SUPPORT_WORKER_URL`` and
   ``SUPPORT_WORKER_TOKEN`` are both set.
 
@@ -25,7 +27,6 @@ import hashlib
 import logging
 import os
 import re
-import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,14 +34,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from constants import SUPPORT_SEND_HOLD_SECONDS, SUPPORT_SENDS_PER_DAY_ALL
+from utils.confirmations import CHANGED, UNKNOWN, Confirmations
 from utils.shared_store import SharedStore, get_store
 
 logger = logging.getLogger(__name__)
 
+TOOL = "send_to_support"
 SUPPORT_EMAIL = "support@tallyfy.com"
 MIN_CHARS = 20
 MAX_CHARS = 4000
-CONFIRM_SECONDS = 15 * 60
 HOUR_SECONDS = 3600
 DAY_SECONDS = 86400
 SENDS_PER_HOUR = 1
@@ -68,12 +70,24 @@ _SURFACE_WORDS = {
 # file a second ticket (review of tallyfy/mcp#1888).
 _BEFORE_SENDING = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 CLIENT_MAX_CHARS = 40
+# The chat host's thread id, sent on every MCP call of a chat turn (tallyfy/mcp#1904).
+# Header names arrive in lower case.
+THREAD_HEADER = "x-chat-thread-id"
+THREAD_MAX_CHARS = 64
 
 _STORE_DOWN = (f"Support cannot take a message from the chat right now. "
                f"The person can email {SUPPORT_EMAIL} now.")
 _DAY_FULL = (f"Support cannot take another message from the chat today. "
              f"The person can email {SUPPORT_EMAIL} now.")
+# Why an id from ``utils.confirmations`` does not fit, in this tool's words.
+_MISMATCH = {
+    UNKNOWN: ("No preview matches this confirmation id. Call send_to_support without "
+              "confirmation_id, show the person the text, and send only after their yes."),
+    CHANGED: ("This summary is not the text the person saw. Call send_to_support without "
+              "confirmation_id to show them the new text first."),
+}
 _CLIENT_UNSAFE = re.compile(r"[^A-Za-z0-9._ -]")
+_THREAD_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
 # 13 or more digits, each pair at most one space or hyphen apart. A card is any span of whole groups
 # in such a run that holds 13 to 19 digits, so a card followed by its expiry or code is still one.
@@ -147,6 +161,7 @@ class SupportDesk:
 
     def __init__(self, store: Optional[SharedStore] = None) -> None:
         self._store = store or SharedStore()
+        self._confirmations = Confirmations(self._store)
 
     def _sent_today(self, person: str, now: float) -> List[Tuple[float, str]]:
         """This person's sends in the last day, as (time, digest of the text)."""
@@ -220,28 +235,16 @@ class SupportDesk:
 
     def preview(self, person: str, text: str, now: float) -> str:
         """A new confirmation id for this person and this exact text."""
-        confirmation_id = secrets.token_urlsafe(12)
-        self._store.put(f"support:pending:{person}:{confirmation_id}",
-                        f"{now + CONFIRM_SECONDS}:{_digest(text)}", CONFIRM_SECONDS)
-        return confirmation_id
+        return self._confirmations.give(TOOL, person, text.strip(), now)
 
     def take(self, person: str, text: str, confirmation_id: str, now: float) -> Optional[str]:
         """Use up a confirmation id. Why it does not fit, or None when it does.
 
-        The id is read and deleted in one step, so two calls with the same id
-        cannot both send. An id tried with a different text is used up too, and
-        the refusal already asks for a new preview.
+        An id tried with a different text is used up too, and the refusal
+        already asks for a new preview.
         """
-        pending = self._store.take(f"support:pending:{person}:{(confirmation_id or '')[:64]}")
-        expires, _, digest = (pending or "").partition(":")
-        if not pending or float(expires) <= now:
-            return ("No preview matches this confirmation id. Call send_to_support without "
-                    "confirmation_id, show the person the text, and send only after their yes.")
-        if digest != _digest(text):
-            return ("This summary is not the text the person saw. Call send_to_support without "
-                    "confirmation_id to show them the new text first.")
-        return None
-
+        problem = self._confirmations.take(TOOL, person, text.strip(), confirmation_id or "", now)
+        return _MISMATCH[problem] if problem else None
 
 
 DESK = SupportDesk(get_store())
@@ -280,13 +283,27 @@ def clean_client(value: Any) -> str:
     return _CLIENT_UNSAFE.sub("", str(value or ""))[:CLIENT_MAX_CHARS].strip()
 
 
+def clean_thread_id(value: Any) -> str:
+    """The chat host's thread id, kept to letters, digits, ``_`` and ``-``, and 64 of them.
+
+    Like the client name, the caller sends it, so it must not be able to start a
+    new line in the ticket.
+    """
+    return _THREAD_UNSAFE.sub("", str(value or ""))[:THREAD_MAX_CHARS]
+
+
 def ticket_payload(summary: str, *, email: str, name: str, org_id: str, user_id: str,
-                   surface: str = SURFACE_IN_APP, client: str = "") -> Dict[str, Any]:
-    """The Worker's ticket body: the person as the customer, the summary as written."""
+                   surface: str = SURFACE_IN_APP, client: str = "", thread_id: str = "") -> Dict[str, Any]:
+    """The Worker's ticket body: the person as the customer, the summary as written.
+
+    An in-app ticket names its chat thread, so support can find the conversation;
+    an external client has no thread of ours to name.
+    """
     first_line = summary.strip().splitlines()[0]
     subject = first_line if len(first_line) <= 80 else first_line[:77].rstrip() + "..."
     client_line = f"\nClient: {client}" if client else ""
-    footer = (f"\n\n--\nSent from {_SURFACE_WORDS[surface]} with the person's yes.{client_line}"
+    thread_line = f"\nChat thread: {thread_id}" if thread_id and surface == SURFACE_IN_APP else ""
+    footer = (f"\n\n--\nSent from {_SURFACE_WORDS[surface]} with the person's yes.{client_line}{thread_line}"
               f"\nOrganization: {org_id}\nUser: {user_id}")
     return {
         "customerEmail": email,
@@ -303,7 +320,9 @@ def send_ticket(payload: Dict[str, Any]) -> SendResult:
     if not sender_ready():
         return SendResult(sent=False, why="off")
     url = os.environ[ENV_URL].strip().rstrip("/") + "/v1/tickets"
-    headers = {"Authorization": f"Bearer {os.environ[ENV_TOKEN].strip()}"}
+    # `System` is the scheme the Worker gives a system caller, which may file for a
+    # person it names (tallyfy/freescout#241). A Bearer it cannot verify is anonymous.
+    headers = {"Authorization": f"System {os.environ[ENV_TOKEN].strip()}"}
     try:
         response = httpx.post(url, json=payload, headers=headers, timeout=SEND_TIMEOUT_SECONDS)
     except _BEFORE_SENDING as exc:

@@ -344,11 +344,11 @@ RETURNS depend on object_type:
   remove_object_from_folder takes. Keep it: no tool can look it up later.
 - 'template'/'checklist': true, and NOT a relation id. Never invent one.
 
+A TEMPLATE IS IN ONE FOLDER. Filing it moves it out of the folder it was in.
 UNFILING A TEMPLATE IS NOT POSSIBLE THROUGH ANY TOOL. Filing sets folder_id as an
 attribute on the template, so there is no membership row for
-remove_object_from_folder, and update_template silently DISCARDS folder_id (absent
-from the SDK's allowed fields, so it returns success having changed nothing). Say
-so rather than guessing, and never report a template as unfiled. Tracked in mcp#619.
+remove_object_from_folder, and update_template refuses folder_id. Say so rather
+than guessing, and never report a template as unfiled. Tracked in mcp#619.
 
 REPEAT CALLS ERROR rather than passing quietly: adding an object already in the
 folder returns 422 "already in this folder". Nothing is duplicated or harmed, so
@@ -359,7 +359,7 @@ treat it as already-done, not as a failure to retry.
         annotations=ToolAnnotations(
             title="Add object to folder",
             readOnlyHint=False,
-            destructiveHint=False,
+            destructiveHint=True,
             idempotentHint=True,
             openWorldHint=True,
         ),

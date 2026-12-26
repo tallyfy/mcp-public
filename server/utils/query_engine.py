@@ -43,11 +43,16 @@ What the engine is NOT used for, and why, is in the docstrings of
 when it translates into an engine query with the same rows, in the same order,
 with the same values. Anything else goes to the classic endpoint without a
 warning, because nothing failed.
+
+The lists with no fallback (members, guests, groups, tags and tasks,
+tallyfy/mcp#1929) are in ``utils/query_lists.py``. They page through
+``read_page`` here too.
 """
 
 import logging
 import math
 import re
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from tallyfy import TallyfyError
@@ -77,7 +82,7 @@ ENGINE_MAX_SKIP_ROWS = 1000
 
 #: api-v2 ``ValueParser::DEFAULT_ID_PATTERN``: the only id shape the engine
 #: takes for a template, folder or process id.
-_ENGINE_ID = re.compile(r"[0-9a-f]{32}")
+ENGINE_ID = re.compile(r"[0-9a-f]{32}")
 
 #: The answers from the query route that mean "use the classic endpoint".
 _FALLBACK_STATUSES = frozenset({404, 422})
@@ -92,22 +97,8 @@ class QueryEngineUnavailable(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _query(sdk: Any, org_id: str, dataset: str, **arguments: Any) -> Any:
-    """One page from the SDK, or ``QueryEngineUnavailable`` when the classic
-    endpoint should answer instead."""
-    method = getattr(sdk, _QUERY_METHODS[dataset])
-    try:
-        return method(org_id, retry_server_errors=False, **arguments)
-    except TallyfyUnexpectedResponseError as exc:
-        raise QueryEngineUnavailable(f"POST {dataset}/query answered a success that is not a page: {exc}") from exc
-    except TallyfyError as exc:
-        status = getattr(exc, "status_code", None)
-        if status in _FALLBACK_STATUSES or (isinstance(status, int) and status >= 500):
-            raise QueryEngineUnavailable(f"POST {dataset}/query answered {status}") from exc
-        raise
-
-
-def _exact_count(meta: Any, dataset: str) -> int:
+def exact_count(meta: Any) -> Optional[int]:
+    """The row count, or None when api-v2 sent an estimate, a lower bound or none."""
     count = meta.count
     if (
         not isinstance(count, int)
@@ -115,12 +106,89 @@ def _exact_count(meta: Any, dataset: str) -> int:
         or meta.count_is_estimate is not False
         or meta.count_is_at_least is not False
     ):
+        return None
+    return count
+
+
+def _query(sdk: Any, org_id: str, dataset: str, **arguments: Any) -> Any:
+    """One page from the SDK, or ``QueryEngineUnavailable`` when the classic
+    endpoint should answer instead."""
+    method = getattr(sdk, _QUERY_METHODS[dataset])
+    try:
+        result = method(org_id, retry_server_errors=False, **arguments)
+    except TallyfyUnexpectedResponseError as exc:
+        raise QueryEngineUnavailable(f"POST {dataset}/query answered a success that is not a page: {exc}") from exc
+    except TallyfyError as exc:
+        status = getattr(exc, "status_code", None)
+        if status in _FALLBACK_STATUSES or (isinstance(status, int) and status >= 500):
+            raise QueryEngineUnavailable(f"POST {dataset}/query answered {status}") from exc
+        raise
+    meta = result.meta
+    if arguments.get("count") and exact_count(meta) is None:
         raise QueryEngineUnavailable(
-            f"POST {dataset}/query gave no exact count (count={count!r}, "
+            f"POST {dataset}/query gave no exact count (count={meta.count!r}, "
             f"countIsEstimate={meta.count_is_estimate!r}, "
             f"countIsAtLeast={meta.count_is_at_least!r})"
         )
-    return count
+    return result
+
+
+def read_page(
+    query: Callable[..., Any],
+    *,
+    columns: List[str],
+    page: int,
+    per_page: int,
+    after: Optional[str] = None,
+    **arguments: Any,
+) -> Tuple[List[Any], Optional[int], Optional[str]]:
+    """Page ``page`` of ``per_page`` rows, the row count, and the cursor of the next page.
+
+    The cursor is None on the last page. ``after`` is the cursor a page before gave:
+    then the page is one call, however far down it is.
+
+    ``query`` is an SDK query method with its ids already bound, and
+    ``arguments`` are its sort, filter and search, which stay fixed for the
+    whole walk because the cursor is valid for them only (api-v2
+    ``TasksQueryController`` swagger, ``cursor``).
+
+    The engine pages with a keyset cursor, not a page number. The rows before
+    the page are read as ids alone, 100 a call, until the rest of them and the
+    page fit one call together. So at 20 a page, pages 1 to 5 are one call each
+    and page 6 is two. The first call asks for ``count: exact``, and the count
+    is None when api-v2 did not give an exact one.
+    """
+    total: Optional[int] = None
+    cursor = after
+    counted = False
+
+    def call(cols: List[str], size: int) -> List[Any]:
+        nonlocal total, cursor, counted
+        result = query(
+            columns=cols, page_size=size, cursor=cursor,
+            count=None if counted else "exact", **arguments,
+        )
+        if not counted:
+            total, counted = exact_count(result.meta), True
+        # The SDK refuses a page that says hasMore without a text nextCursor.
+        cursor = result.meta.next_cursor if result.meta.has_more else None
+        rows = list(result.data)
+        if len(rows) > size or (not rows and cursor):
+            # Either would put the next page at the wrong row.
+            raise TallyfyUnexpectedResponseError(
+                f"The table query engine returned {len(rows)} rows for a page of {size}"
+            )
+        return rows
+
+    skip = 0 if after else (page - 1) * per_page
+    while skip + per_page > QUERY_PAGE_SIZE_MAX and skip > 0:
+        skip -= len(call([], min(skip, QUERY_PAGE_SIZE_MAX)))
+        if cursor is None:
+            # The rows ran out before this page starts: it is past the end,
+            # which the classic endpoint answers with an empty page too.
+            return [], total, None
+    rows = call(columns, skip + per_page)
+    return rows[skip:], total, cursor
 
 
 def query_page(
@@ -134,63 +202,26 @@ def query_page(
     per_page: int,
     filter_tree: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[QueryRow], int]:
-    """Read page ``page`` of ``per_page`` rows and the exact row count.
-
-    The engine pages with a keyset cursor, so for page N the ids of the
-    (N - 1) * per_page rows before it are read first, with no other column, at
-    most 100 a call. The first call of every walk asks for ``count: exact``.
-    The cursor is valid for the same sort and filter only (api-v2
-    ``TasksQueryController`` swagger, ``cursor``), and both stay fixed here.
-
-    Returns the SDK's typed rows, and the count.
-    """
+    """Read page ``page`` of ``per_page`` templates or processes and the exact
+    row count, or raise ``QueryEngineUnavailable``. Returns the SDK's typed
+    rows, and the count."""
     if dataset not in _QUERY_METHODS:
         raise ValueError(f"no query engine read for dataset {dataset!r}")
-
-    total: Optional[int] = None
-    cursor: Optional[str] = None
-    skip = (page - 1) * per_page
-
-    def call(cols: List[str], size: int) -> List[QueryRow]:
-        nonlocal total, cursor
-        result = _query(
-            sdk, org_id, dataset,
-            columns=cols,
-            sort=sort,
-            filter_=filter_tree or None,
-            page_size=size,
-            cursor=cursor,
-            count="exact" if total is None else None,
+    try:
+        rows, total, _next = read_page(
+            partial(_query, sdk, org_id, dataset),
+            columns=columns, page=page, per_page=per_page,
+            sort=sort, filter_=filter_tree or None,
         )
-        meta = result.meta
-        if total is None:
-            total = _exact_count(meta, dataset)
-        # The SDK refuses a page that says hasMore without a text nextCursor.
-        cursor = meta.next_cursor if meta.has_more else None
-        return list(result.data)
-
-    while skip > 0:
-        size = min(skip, QUERY_PAGE_SIZE_MAX)
-        read = len(call([], size))
-        if read > size or (read == 0 and cursor):
-            # Either would put the next page at the wrong row.
-            raise QueryEngineUnavailable(
-                f"POST {dataset}/query returned {read} rows for a page of {size}"
-            )
-        skip -= read
-        if cursor is None:
-            # The rows ran out before this page starts: it is past the end,
-            # which the classic endpoint answers with an empty page too.
-            assert total is not None
-            return [], total
-
-    rows = call(columns, per_page)
-    assert total is not None
-    if len(rows) > per_page:
-        raise QueryEngineUnavailable(
-            f"POST {dataset}/query returned {len(rows)} rows for a page of {per_page}"
-        )
+    except TallyfyUnexpectedResponseError as exc:
+        raise QueryEngineUnavailable(f"POST {dataset}/query: {exc}") from exc
+    assert total is not None  # _query raises when the count is not exact
     return rows, total
+
+
+def page_count(total: Optional[int], per_page: int) -> Optional[int]:
+    """How many pages ``total`` rows make, 1 for none, or None when unknown."""
+    return None if total is None else max(1, math.ceil(total / per_page))
 
 
 def engine_or_classic(
@@ -247,11 +278,10 @@ def engine_listing(
         per_page=per_page,
         filter_tree=filter_tree,
     )
-    total_pages = max(1, math.ceil(total / per_page)) if total else 1
     return shape_page(
         serialize_dataclass([row_mapper(row) for row in rows]),
         total=total,
-        total_pages=total_pages,
+        total_pages=page_count(total, per_page),
         page=page,
         page_offset=page_offset,
         compact_fields=compact_fields,
@@ -272,18 +302,19 @@ def _ids(value: Optional[str]) -> Optional[List[str]]:
     parts = str(value).split(",")
     if not parts or len(parts) > QUERY_LIST_VALUES_MAX:
         return None
-    if not all(_ENGINE_ID.fullmatch(part) for part in parts):
+    if not all(ENGINE_ID.fullmatch(part) for part in parts):
         return None
     return parts
 
 
-def _id_condition(column: str, ids: List[str]) -> Dict[str, Any]:
+def id_condition(column: str, ids: List[str]) -> Dict[str, Any]:
     if len(ids) == 1:
         return {"column": column, "operator": "eq", "value": ids[0]}
     return {"column": column, "operator": "in", "value": ids}
 
 
-def _and(conditions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def all_of(conditions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The conditions a row must all meet, as one filter, or None for no filter."""
     if not conditions:
         return None
     if len(conditions) == 1:
@@ -357,23 +388,23 @@ def templates_query(folder: Optional[str], page: Optional[int], per_page: int) -
         return None
     return {
         "page": engine_page,
-        "filter_tree": _id_condition("folder", ids) if ids else None,
+        "filter_tree": id_condition("folder", ids) if ids else None,
         "sort": TEMPLATE_SORT,
     }
 
 
-def _member_id(value: Optional[QueryRef]) -> Any:
-    """``{id: "12", label: ...}`` -> 12, the integer the classic row carries.
+def member_id(raw: Any) -> Any:
+    """``"12"`` -> 12, the integer the classic row carries.
 
     api-v2 sends a member id as text (``ChecklistsDataset::member``,
     ``(string) $id``), and the SDK keeps it as sent.
     """
-    if value is None:
-        return None
-    raw = value.id
-    if isinstance(raw, str) and raw.isdigit():
-        return int(raw)
-    return raw
+    return int(raw) if isinstance(raw, str) and raw.isdigit() else raw
+
+
+def ref_member_id(value: Optional[QueryRef]) -> Any:
+    """``{id: "12", label: ...}`` -> 12, or None for no member."""
+    return None if value is None else member_id(value.id)
 
 
 def template_row(row: TemplateQueryRow) -> Dict[str, Any]:
@@ -414,12 +445,12 @@ def template_row(row: TemplateQueryRow) -> Dict[str, Any]:
         "title": row.title,
         "starred": row.starred,
         "explanation_video": row.explanation_video,
-        "created_by": _member_id(row.created_by),
+        "created_by": ref_member_id(row.created_by),
         "started_processes": row.processes_count,
         "created_at": row.created_at,
         "last_updated": row.last_updated,
         "type": row.type,
-        "last_updated_by": _member_id(row.last_updated_by),
+        "last_updated_by": ref_member_id(row.last_updated_by),
         "is_pinned": row.is_pinned,
         "steps_count": row.steps_count,
         "status": row.status,
@@ -530,12 +561,12 @@ def runs_query(
     if status is not None:
         conditions.append({"column": "status", "operator": "eq", "value": status})
     if template_ids:
-        conditions.append(_id_condition("template", template_ids))
+        conditions.append(id_condition("template", template_ids))
     if folder_ids:
-        conditions.append(_id_condition("folder", folder_ids))
+        conditions.append(id_condition("folder", folder_ids))
     return {
         "page": engine_page,
-        "filter_tree": _and(conditions),
+        "filter_tree": all_of(conditions),
         "sort": [{"column": "started_at", "dir": direction}],
     }
 
@@ -602,10 +633,10 @@ def run_row(row: RunQueryRow) -> Dict[str, Any]:
             "total": total,
             "percent": _percent(complete, total),
         },
-        "started_by": _member_id(row.started_by),
+        "started_by": ref_member_id(row.started_by),
         "starred": row.starred,
         "due_date": row.due,
-        "owner_id": _member_id(row.owner),
+        "owner_id": ref_member_id(row.owner),
         "started_at": row.started_at,
         "last_updated": row.last_updated,
         "type": row.type,

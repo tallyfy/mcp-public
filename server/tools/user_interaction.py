@@ -24,7 +24,7 @@ read them.
 
 ``send_to_support`` is the one tool here that acts: it passes the user's
 question to Tallyfy support, in two calls, so nothing is sent before the user
-has seen the exact text and said yes. Its parts that need no MCP framework are
+has seen the exact text and said yes. Everything but the tool itself is
 in ``utils/support_handoff.py``. Each send it tries is one ``mcp_support_send``
 event in the logging stack (``durable_event_log``).
 """
@@ -50,6 +50,7 @@ from utils.auth_context import (
     get_authenticated_credentials,
     get_mcp_scopes,
 )
+from utils.confirmations import CONFIRM_SECONDS
 from utils.fastmcp_errors import handle_tallyfy_errors
 from utils.sdk_client import TallyfySDK
 
@@ -385,7 +386,7 @@ def register_user_interaction_tools(mcp):
             return _support_result(
                 "preview", text=summary.strip(), reply_to=email,
                 confirmation_id=desk.preview(person, summary, now),
-                expires_in_seconds=support_handoff.CONFIRM_SECONDS,
+                expires_in_seconds=CONFIRM_SECONDS,
                 note=("Nothing was sent. Show the user this text and who support will reply to, and ask "
                       "for a yes. Send only after the yes, with the same summary and this confirmation_id."),
             )
@@ -394,9 +395,12 @@ def register_user_interaction_tools(mcp):
             return _support_result("refused", message=mismatch)
         name = " ".join(str(getattr(me, part, "") or "").strip() for part in ("first_name", "last_name")).strip()
         surface = support_handoff.surface_of(get_mcp_scopes())
-        client = support_handoff.clean_client(get_http_headers().get("x-client-type"))
+        headers = get_http_headers()
+        client = support_handoff.clean_client(headers.get("x-client-type"))
+        thread_id = support_handoff.clean_thread_id(headers.get(support_handoff.THREAD_HEADER))
         payload = support_handoff.ticket_payload(
-            summary, email=email, name=name, org_id=org_id, user_id=user_id, surface=surface, client=client)
+            summary, email=email, name=name, org_id=org_id, user_id=user_id, surface=surface, client=client,
+            thread_id=thread_id)
         limit = desk.reserve(person, summary, now)
         if limit:
             return _support_result("refused", message=limit)

@@ -112,13 +112,15 @@ CONFIRM = Block(
     server_heading="## How to talk to users",
     body="""\
 - CONFIRM BEFORE DESTROYING: anything that deletes, archives or bulk-changes waits for the user's reply of yes, naming what goes.
-- ask_user_question / _to_rank / _to_confirm when the answer must be structured; plain prose otherwise.""",
+- ask_user_question / _to_rank / _to_confirm when the answer must be structured; plain prose otherwise.
+- Wants a person, or two failed tries: offer send_to_support, sent after their yes.""",
 )
 
-# The first line is tallyfy/mcp#1948. The chat host also holds the administrator
-# ones and the template permission changes for the person's yes
-# (host/client/access_gate.py), and not an invitation or a role change below
-# administrator. Another client has only this line and the tool hints.
+# The first line is tallyfy/mcp#1948. For the administrator ones and the template
+# permission changes the server answers every client with a preview first
+# (utils/confirmations.py), and the chat host holds the second call for the
+# person's yes (host/client/access_gate.py). An invitation or a role change
+# below administrator has only this line and the tool hints.
 TALKING = Block(
     name="talking",
     surfaces=BOTH,

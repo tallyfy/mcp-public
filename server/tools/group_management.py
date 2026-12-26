@@ -3,6 +3,7 @@ Group Management Tools
 Tools for managing organization groups
 """
 
+from functools import partial
 from typing import List, Optional
 
 from fastmcp.exceptions import ToolError
@@ -19,10 +20,21 @@ from utils.fastmcp_types import (
     GroupName,
     OptionalBool,
     OptionalString,
+    PageCursor,
     PageNumber,
     PageOffset,
 )
-from utils.pagination import fetch_single_page
+from utils.query_lists import (
+    GROUP_COLUMNS,
+    GROUP_SORT,
+    GUEST_COLUMNS,
+    GUEST_SORT,
+    GUEST_STATS_COLUMNS,
+    all_rows,
+    group_row,
+    guest_row,
+    query_listing,
+)
 from utils.sdk_client import TallyfySDK
 from utils.sdk_serializer import compact_result, serialize_dataclass
 
@@ -32,7 +44,7 @@ def register_group_management_tools(mcp):
 
     @mcp.tool(
         name="get_organization_guests",
-        description="Get all organization guests with full profile data. All parameters are optional. Use 'with_stats' (true/false) to include guest activity statistics. PAGINATION: Returns 20 results per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count.",
+        description="Get the organization's guests, sorted by email: 'id', 'email', 'name', 'created_at' and 'details' (company, digest days, last visit, when and by whom the guest was disabled). All parameters are optional. Use 'with_stats' (true/false) to include guest activity statistics. For one guest's phone, timezone or links use get_guest(email). For a guest's tasks call get_guest_tasks with the 'email', because 'id' is not its guest_id. PAGINATION: Returns 20 results per page. For the next page pass meta.next_cursor as 'cursor', leave 'page_offset' out and keep the other arguments. It is one quick step however long the list is, and the last page has none. meta.total_pages shows total page count, or null when Tallyfy could not count. page=N opens any page. A page far down the list takes longer that way. For one guest whose email you have, get_guest is quicker.",
         tags={"users", "organization", "guests", "read-only"},
         annotations=ToolAnnotations(
             title="Get organization guests",
@@ -45,13 +57,19 @@ def register_group_management_tools(mcp):
     )
     @track_tool_execution("get_organization_guests")
     @handle_tallyfy_errors("get organization guests")
-    def get_organization_guests(with_stats: OptionalBool = False, page: PageNumber = 1, page_offset: PageOffset = 0) -> GenericDict:
+    def get_organization_guests(
+        with_stats: OptionalBool = False,
+        page: PageNumber = 1,
+        page_offset: PageOffset = 0,
+        cursor: PageCursor = None,
+    ) -> GenericDict:
         """
-        Get guests in an organization with full profile data.
+        Get guests in an organization, sorted by email.
 
         Args:
             with_stats: Include guest statistics (default: False)
             page: Page number to fetch (default: 1)
+            cursor: meta.next_cursor of the answer before, in place of page and page_offset
 
         Returns:
             Dict with 'data' (list of guests) and 'meta' (pagination info)
@@ -59,11 +77,12 @@ def register_group_management_tools(mcp):
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             return ToolResult(
-                content=fetch_single_page(
-                    sdk.users.get_organization_guests,
-                    org_id,
-                    page=page, page_offset=page_offset or 0,
-                    with_stats=with_stats,
+                content=query_listing(
+                    partial(sdk.query_guests, org_id),
+                    columns=GUEST_COLUMNS + (GUEST_STATS_COLUMNS if with_stats else []),
+                    row=guest_row,
+                    sort=GUEST_SORT,
+                    page=page, page_offset=page_offset, cursor=cursor,
                 ),
                 structured_content=None
             )
@@ -92,7 +111,9 @@ def register_group_management_tools(mcp):
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            # This endpoint returns a flat list without pagination — fetch once
+            # Not query_guests: its rows have no guest code, the id a caller
+            # passes to get_guest_tasks (tallyfy/mcp#1929). This route returns
+            # the whole list in one call.
             guests_list = sdk.users.get_organization_guests_list(org_id)
             return ToolResult(
                 content=compact_result({"data": serialize_dataclass(guests_list.data), "count": len(guests_list.data) if guests_list.data else 0}),
@@ -126,9 +147,11 @@ def register_group_management_tools(mcp):
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            groups = sdk.groups.get_groups(org_id, q=q)
+            groups, _all = all_rows(
+                partial(sdk.query_groups, org_id), columns=GROUP_COLUMNS, sort=GROUP_SORT, search=q or None
+            )
             return ToolResult(
-                content=compact_result([serialize_dataclass(g) for g in groups]) if groups else [],
+                content=compact_result(serialize_dataclass([group_row(g) for g in groups])),
                 structured_content=None
             )
 

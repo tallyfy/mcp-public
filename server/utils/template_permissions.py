@@ -36,12 +36,10 @@ Four facts about the read shape what is sent:
 * Former members. A member's grants stay when they leave (the ``Delete\\User``
   observer does not touch ``checklist_permissions``), and the creator is named
   even after they left. The PUT's ``org_user`` rule refuses, with a 422 and
-  nothing saved, any id without a live ``organizations_users`` row, and the
-  ``users-list`` read (``Organization::users``, ``deleted_at`` null) returns
-  exactly the ids it accepts. So every member list is filtered against that
-  read before sending, and the result names each id dropped. api-v2 keeps that
-  read for 300 seconds (``OrganizationUsersController::usersList``), so an id
-  missing from it counts as gone only when the live list leaves it out too.
+  nothing saved, any id without a live ``organizations_users`` row, and
+  ``POST users/query`` (``MemberVisibility::query``) lists exactly the ids it
+  accepts, read live. So the held ids are looked up there before sending, one
+  that has no row is dropped, and the result names each id dropped.
 * Guests are sent exactly as read. A guest address or group new to the lists
   would be created and emailed (``ChecklistPermissionService::getGuests`` and
   the ``GuestPermissions`` observer); one already in them is left as it is.
@@ -51,11 +49,25 @@ import logging
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Collection, Dict, Iterable, Iterator, List, Optional, Sequence, cast
+from typing import (
+    Collection,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    cast,
+)
 
 from fastmcp.exceptions import ToolError
 from tallyfy import TallyfyError
-from tallyfy.models import TEMPLATE_PERMISSION_KEYS, TemplatePermissions
+from tallyfy.models import (
+    TEMPLATE_PERMISSION_KEYS,
+    GroupQueryRow,
+    TemplatePermissions,
+    UserQueryRow,
+)
 
 from utils.fastmcp_errors import (
     _extract_api_message,
@@ -63,6 +75,7 @@ from utils.fastmcp_errors import (
     classify_tool_error,
     tag_error_class,
 )
+from utils.query_engine import member_id
 
 logger = logging.getLogger(__name__)
 
@@ -138,24 +151,30 @@ def one_change_at_a_time(org_id: str, template_id: str) -> Iterator[None]:
 class Names:
     """Member and group names by id, for showing ids to a person.
 
-    ``members`` holds every current member of the organization, so it also
-    answers which ids an update may send.
+    An id that was looked up and has no name here is not a current member or
+    group of the organization, so it also answers which ids an update may send.
     """
 
     members: Dict[int, str]
     groups: Dict[str, str]
+    #: Each member's address, for a sentence that must tell two people of one name apart.
+    addresses: Dict[int, str] = field(default_factory=dict)
 
     @classmethod
-    def from_sdk(cls, users: Iterable, groups: Iterable) -> "Names":
-        return cls(members={}, groups={g.id: g.name for g in groups}).with_members(users)
+    def from_rows(cls, members: Iterable[UserQueryRow], groups: Iterable[GroupQueryRow]) -> "Names":
+        """The names in rows of ``query_users`` and ``query_groups``. A member with no name shows their email."""
+        members = list(members)
+        return cls(
+            members={member_id(m.id): m.name or m.email for m in members},
+            groups={g.id: g.name for g in groups},
+            addresses={member_id(m.id): m.email for m in members if m.name and m.email},
+        )
 
-    def with_members(self, users: Iterable) -> "Names":
-        """These names and the given members'."""
-        members = dict(self.members)
-        for user in users:
-            name = user.full_name or " ".join(p for p in (user.first_name, user.last_name) if p)
-            members[user.id] = name or user.email
-        return replace(self, members=members)
+    def with_addresses(self) -> "Names":
+        """The same names, each member's followed by their address."""
+        return replace(self, members={
+            m: f"{name} ({self.addresses[m]})" if m in self.addresses else name for m, name in self.members.items()
+        })
 
     def member(self, member_id: int) -> dict:
         return {"id": member_id, "name": self.members.get(member_id)}
@@ -234,6 +253,12 @@ def unread_lists(permissions: TemplatePermissions) -> List[str]:
 def held_member_ids(permissions: TemplatePermissions) -> set[int]:
     """Every member id that holds any type."""
     return {m for name in PERMISSION_ACTIONS for m in getattr(permissions, name)}
+
+
+def held_group_ids(permissions: TemplatePermissions) -> set[str]:
+    """Every group id that holds any type, and every guest group that may read."""
+    held = {g for name in PERMISSION_ACTIONS for g in getattr(permissions, f"{name}_group")}
+    return held.union(permissions.checklist_read_guest_group)
 
 
 def holders(members: Sequence[int], groups: Sequence[str], names: Names) -> dict:
@@ -390,12 +415,40 @@ def elsewhere_refusal(change: PermissionChange, template_id: str) -> str:
     )
 
 
-def summary(change: PermissionChange, template_id: str, names: Names) -> str:
-    """One line on what the change did, for a person reading a bulk run."""
+def _added_and_removed(change: PermissionChange, names: Names) -> tuple[str, str]:
+    """Who the change gives the right to, and who it takes it from, in words. Either may be empty."""
     added = names.phrase([m for m in change.members_after if m not in change.members_before],
                          [g for g in change.groups_after if g not in change.groups_before])
     removed = names.phrase([m for m in change.members_before if m not in change.members_after],
                            [g for g in change.groups_before if g not in change.groups_after])
+    return added, removed
+
+
+def named_template(title: Optional[str], template_id: str) -> str:
+    """A template as a preview names it. Two templates can have one title, so the id stands beside it."""
+    return f'template "{title or "untitled"}" ({template_id})'
+
+
+def planned(change: PermissionChange, template: str, names: Names) -> str:
+    """The change in one sentence before it is made, for the person who confirms it (utils/confirmations.py).
+
+    It leaves out the members who have left and are dropped with it: they are in :func:`notices` afterwards.
+    One yes may cover several rights on a template. The first write drops them, so a sentence that named
+    them would read differently by the second call, and that call would be refused.
+    """
+    added, removed = _added_and_removed(change, names.with_addresses())
+    will = " and ".join(part for part in (added and f"give {added}", removed and f"take from {removed}") if part)
+    everyone = ""
+    if change.opens:
+        everyone = ", and open it to everyone in the organization"
+    elif change.limits:
+        everyone = ", and stop it being open to everyone in the organization"
+    return f"On {template}, {will} the right to {PERMISSION_ACTIONS[change.permission]}{everyone}."
+
+
+def summary(change: PermissionChange, template_id: str, names: Names) -> str:
+    """One line on what the change did, for a person reading a bulk run."""
+    added, removed = _added_and_removed(change, names)
     done = "; ".join(part for part in (added and f"added {added}", removed and f"removed {removed}") if part)
     return f"Template {template_id}, who can {PERMISSION_ACTIONS[change.permission]}: {done}."
 

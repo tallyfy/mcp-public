@@ -123,6 +123,8 @@ _INTERNAL_ONLY_KEYS: frozenset[str] = frozenset({
     "internal_org_hash",
     "alias_resolved_from",
     "_internal_alias_chain",
+    # The organization that pays for this one: another organization's id.
+    "billing_parent_id",
 })
 
 # Keys whose VALUE is a canonical field_type code that we should translate

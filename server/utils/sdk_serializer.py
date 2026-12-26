@@ -759,43 +759,6 @@ def compact_search_all_buckets(
     return out
 
 
-def serialize_paginated_response(response_obj: Any) -> Dict[str, Any]:
-    """
-    Serialize a paginated SDK response (UsersList, TasksList, RunsList, etc.)
-    to a dictionary with 'data', 'meta', and 'count' keys.
-    Applies compaction to stay under the CLI size limit.
-
-    Args:
-        response_obj: Paginated response object with .data and .meta attributes,
-                     or a plain list for backward compatibility with tests
-
-    Returns:
-        Dictionary with 'data' (list of items), 'meta' (pagination info), and 'count' (total count)
-    """
-    if response_obj is None:
-        return {"data": [], "count": 0}
-
-    # Handle plain lists (for test backward compatibility)
-    if isinstance(response_obj, list):
-        result = {
-            "data": serialize_dataclass(response_obj),
-            "count": len(response_obj)
-        }
-        return compact_result(result)
-
-    # Handle structured SDK response objects with .data attribute
-    count = response_obj.count if hasattr(response_obj, 'count') else len(response_obj.data) if hasattr(response_obj, 'data') else 0
-
-    result = {
-        "data": serialize_dataclass(response_obj.data),
-        "count": count
-    }
-    meta = serialize_dataclass(response_obj.meta) if hasattr(response_obj, 'meta') else None
-    if not _is_empty(meta):
-        result["meta"] = meta
-    return compact_result(result)
-
-
 # Task fields that are always present but carry no actionable information for Claude.
 # These are internal platform flags, duplicates, or fields that are only meaningful
 # when non-default (and are already implied by other fields when they are non-default).

@@ -219,7 +219,8 @@ def resolve_run_starter_user_id(sdk: Any, org_id: str, template_id: str) -> Opti
     if me.type is None:
         return None
     if me.type == _BOT_USER_TYPE:
-        template = sdk.templates.get_template(org_id, template_id=template_id)
+        # `owner_id` comes with every read, so this one asks for no steps.
+        template = sdk.templates.get_template(org_id, template_id=template_id, with_="prerun")
         return getattr(template, "owner_id", None) if template is not None else None
 
     return getattr(me, "id", None)

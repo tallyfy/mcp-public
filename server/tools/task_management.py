@@ -4,6 +4,7 @@ Tools for managing tasks and task assignments
 """
 
 import logging
+from functools import partial
 from typing import Any, Dict, List, Optional, Union
 
 from fastmcp.exceptions import ToolError
@@ -14,6 +15,7 @@ from fastmcp.tools import ToolResult
 # key TaskTransformer sends, so nothing is read raw any more.
 from mcp.types import ToolAnnotations
 from tallyfy import TaskOwners
+from tallyfy.models import Guest
 
 from metrics import track_tool_execution
 from tools.form_fields import (
@@ -38,6 +40,7 @@ from utils.fastmcp_errors import (
     tag_error_class,
 )
 from utils.fastmcp_types import (
+    AssigneeNames,
     LocalDeadline,
     OptionalBool,
     OptionalGuestId,
@@ -46,9 +49,11 @@ from utils.fastmcp_types import (
     OptionalProcessId,
     OptionalString,
     OptionalUserId,
+    PageCursor,
     PageNumber,
     PageOffset,
     ProcessId,
+    ProcessIdOrName,
     TaskId,
     TaskTitle,
     TopSecretFlag,
@@ -56,8 +61,22 @@ from utils.fastmcp_types import (
 from utils.field_value_encoding import coerce_field_values_safely
 from utils.guest_assignment import normalize_guest_emails
 from utils.pagination import fetch_single_page
+from utils.query_engine import member_id
+from utils.query_lists import (
+    GUEST_TASK_COLUMNS,
+    ambiguous_name,
+    cursor_refused,
+    find_groups,
+    find_members,
+    guest_task_row,
+    guest_task_sort,
+    guest_tasks_filter,
+    one_member,
+    query_listing,
+    tasks_of_guest,
+)
 from utils.sdk_client import TallyfySDK
-from utils.sdk_reads import required_list
+from utils.sdk_reads import read_together, required_list
 from utils.sdk_serializer import (
     compact_dict_list_field,
     serialize_dataclass,
@@ -743,16 +762,52 @@ def _search_process_by_name(sdk, org_id: str, process_name: str) -> str:
 
 logger = logging.getLogger(__name__)
 
-def resolve_user_ids(api_key: str, org_id: str, user_names: List[str], user_emails: List[str]) -> List[int]:
+def _members_named(name: str, members: List[Any]) -> List[Any]:
+    """The members a name could mean: those with exactly that name, and those whose
+    name begins with it as a whole word ("Alex" is Alex Smith, not Alexa Ray).
+    An exact name of more than one word means only those with exactly that name."""
+    wanted = name.strip().lower()
+    exact = [m for m in members if m.name and m.name.lower() == wanted]
+    if exact and " " in wanted:
+        return exact
+    return exact + [m for m in members if m.name and m.name.lower().startswith(f"{wanted} ")]
+
+
+def _first_names(api_key: str, org_id: str) -> Dict[int, str]:
+    """Each member's first name in lower case, by member id.
+
+    "Mary Ann" can be the first name of Mary Ann Lee, and then "Mary" is not.
+    """
+    with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+        # Not query_users: its rows have the whole name and no first name of its own.
+        users = sdk.users.get_organization_users_list(org_id).data
+    return {u.id: (u.first_name or "").lower() for u in users}
+
+
+def resolve_user_ids(
+    api_key: str, org_id: str, user_names: List[str], user_emails: List[str], *, pass_over_disabled: bool = True
+) -> List[int]:
     """Resolve user names and emails to user IDs.
+
+    Only the members asked for are read, however many the organization has
+    (``find_members``, tallyfy/mcp#1929). A name that is only the beginning of one
+    member's name needs the short member list too, which is read once a call
+    (``_first_names``).
 
     Lets TallyfyError and other exceptions propagate so @handle_tallyfy_errors
     on the calling tool can categorize them correctly (issue #228).
 
-    Raises ToolError when a name matches multiple users by first-name only
-    (closes #153 ambiguity gap — previously silently picked the first match).
-    Full-name and email matches always take precedence over first-name fallback,
-    so ``user_name="Alex Smith"`` resolves uniquely even when multiple "Alex"s exist.
+    Raises ToolError when a name matches several members (closes #153 ambiguity
+    gap, previously silently picked one), unless only one of them is not disabled
+    and ``pass_over_disabled`` (``one_member``, #1967). A full name of more than one
+    word takes precedence over a first name, so ``user_name="Alex Smith"`` resolves
+    uniquely even when multiple "Alex"s exist.
+
+    A first name resolves when no other member's name begins with that whole word,
+    apart from the disabled members passed over
+    ("Bob" for Bob Smith, whether or not there is a Bobby Ray). Any other whole
+    words that begin a name ("Mary Smith" for Mary Smith Jones) raise ToolError
+    naming that member, so a task never goes to a person nobody named (#1941).
 
     ALSO raises ToolError naming every input that matched NOBODY (#1290).
     It used to append only what it found and return, so a caller handing it two
@@ -760,82 +815,78 @@ def resolve_user_ids(api_key: str, org_id: str, user_names: List[str], user_emai
     to tell a partial resolution from a complete one. On the write path
     (``create_standalone_task``) that is an assignee silently dropped from a task
     somebody is relying on. A guest email is the common case, because a guest is
-    never in ``get_organization_users_list``, so the message says so.
+    never a member, so the message says so.
     """
     if not user_names and not user_emails:
         return []
 
     with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-        users_list = sdk.users.get_organization_users_list(org_id)
-        users = users_list.data
-        resolved_ids: List[int] = []
+        members = find_members(sdk, org_id, emails=user_emails, names=user_names)
+    by_email = {m.email.lower(): m for m in members if m.email}
 
-        users_by_email = {user.email.lower(): user.id for user in users if user.email}
-        users_by_name = {
-            f"{user.first_name} {user.last_name}".lower(): user.id
-            for user in users if user.first_name and user.last_name
-        }
-        users_by_username = {user.username.lower(): user.id for user in users if user.username}
+    resolved_ids: List[int] = []
+    unresolved: List[str] = []
+    first_names: Optional[Dict[int, str]] = None
 
-        unresolved: List[str] = []
+    for email in user_emails:
+        member = by_email.get(email.strip().lower())
+        if member is None:
+            unresolved.append(email)
+        else:
+            resolved_ids.append(member_id(member.id))
 
-        for email in user_emails:
-            if email.lower() in users_by_email:
-                resolved_ids.append(users_by_email[email.lower()])
-            else:
-                unresolved.append(email)
+    for name in user_names:
+        named = _members_named(name, members)
+        what_next = "Provide a more specific user_name (full name), or pass user_email or user_id directly."
+        member = one_member(name, named, what_next, pass_over_disabled=pass_over_disabled)
+        if member is None:
+            unresolved.append(name)
+            continue
+        wanted = name.strip().lower()
+        if member.name.lower() != wanted:
+            if first_names is None:
+                first_names = _first_names(api_key, org_id)
+            if first_names.get(member_id(member.id)) != wanted:
+                if len(named) > 1:
+                    # The disabled member passed over may be the one with this first name.
+                    raise ambiguous_name(name, named, what_next)
+                raise ToolError(
+                    f"No organization member has the full name or first name '{name}', so nothing was done. "
+                    f"One member's name begins with it: {member.name} <{member.email}> (id={member.id}). "
+                    f"Ask the person if that is who they mean, then pass the full name or the email."
+                )
+        resolved_ids.append(member_id(member.id))
 
-        # Build first-name -> list of user records (NOT first-name -> first id)
-        # so we can detect ambiguity instead of silently picking one.
-        users_by_first_name: Dict[str, List[Any]] = {}
-        for user in users:
-            fn = user.first_name.lower() if user.first_name else ""
-            if fn:
-                users_by_first_name.setdefault(fn, []).append(user)
+    if unresolved:
+        rendered = ", ".join(repr(v) for v in unresolved)
+        raise ToolError(
+            f"No organization member matches {rendered}. Nothing was "
+            f"assigned. An EMAIL that matches no member usually belongs to a "
+            f"GUEST, who is never in the member list: pass it in "
+            f"'guest_emails' instead. Use get_organization_users() to browse "
+            f"members, or get_organization_guests() to browse guests."
+        )
 
-        for name in user_names:
-            name_lower = name.lower()
-            if name_lower in users_by_name:
-                resolved_ids.append(users_by_name[name_lower])
-            elif name_lower in users_by_username:
-                resolved_ids.append(users_by_username[name_lower])
-            elif name_lower in users_by_first_name:
-                candidates = users_by_first_name[name_lower]
-                if len(candidates) > 1:
-                    rendered = ", ".join(
-                        f"{u.first_name} {u.last_name} <{u.email}> (id={u.id})"
-                        for u in candidates
-                    )
-                    raise ToolError(
-                        f"Name '{name}' is ambiguous, {len(candidates)} users match: "
-                        f"{rendered}. Provide a more specific user_name (full name), "
-                        f"or pass user_email or user_id directly."
-                    )
-                resolved_ids.append(candidates[0].id)
-            else:
-                unresolved.append(name)
-
-        if unresolved:
-            rendered = ", ".join(repr(v) for v in unresolved)
-            raise ToolError(
-                f"No organization member matches {rendered}. Nothing was "
-                f"assigned. An EMAIL that matches no member usually belongs to a "
-                f"GUEST, who is never in the member list: pass it in "
-                f"'guest_emails' instead. Use get_organization_users() to browse "
-                f"members, or get_organization_guests() to browse guests."
-            )
-
-        return resolved_ids
+    return resolved_ids
 
 
-def resolve_guest_ids(api_key: str, org_id: str, guest_emails: List[str]) -> List[str]:
-    """Resolve guest emails to guest IDs via direct lookup.
+GUEST_WITHOUT_CODE_NOTE = (
+    "Only tasks that are assigned to this guest directly and that you may see are listed. "
+    "The guest can have others, also when this list is empty."
+)
+
+
+def find_guests(api_key: str, org_id: str, guest_emails: List[str]) -> List[Guest]:
+    """The guests of this organization with these emails, each looked up directly.
+
+    ``guest_id``, the code of the guest's own page, is None when the API does not
+    give it to the person asking. That guest is found all the same (#1968).
 
     Other failures (auth, network, server) propagate to @handle_tallyfy_errors.
 
     A per-guest 404 used to be swallowed "so a missing guest doesn't fail the
     whole batch", which meant a batch of three emails where one was unknown came
-    back as two ids with nothing said, and the caller could not tell a partial
+    back as two guests with nothing said, and the caller could not tell a partial
     result from a complete one (#1290). It now collects them and raises naming
     every email it could not resolve.
 
@@ -850,7 +901,7 @@ def resolve_guest_ids(api_key: str, org_id: str, guest_emails: List[str]) -> Lis
         return []
 
     from tallyfy.models import TallyfyError
-    resolved_ids = []
+    found: List[Guest] = []
     unresolved: List[str] = []
     with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
         for email in guest_emails:
@@ -877,10 +928,10 @@ def resolve_guest_ids(api_key: str, org_id: str, guest_emails: List[str]) -> Lis
                 # refusal. It is NOT swallowed; #1290 banned the silent drop.
                 unresolved.append(email)
                 continue
-            if guest and guest.guest_id:
-                resolved_ids.append(guest.guest_id)
+            if guest and guest.id:
+                found.append(guest)
             else:
-                # A 200 carrying no guest_id is just as unresolved as a 404, and
+                # An answer that holds no guest is just as unresolved as a 404, and
                 # it used to fall through the `if` and disappear.
                 unresolved.append(email)
 
@@ -891,7 +942,7 @@ def resolve_guest_ids(api_key: str, org_id: str, guest_emails: List[str]) -> Lis
             f"get_organization_guests() to browse guests, or "
             f"get_organization_users() if the address belongs to a member."
         )
-    return resolved_ids
+    return found
 
 
 def resolve_group_ids(api_key: str, org_id: str, group_names: List[str]) -> List[str]:
@@ -903,9 +954,10 @@ def resolve_group_ids(api_key: str, org_id: str, group_names: List[str]) -> List
     if not group_names:
         return []
     with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-        groups = sdk.groups.get_groups(org_id)
-        groups_by_name = {g.name.lower(): g.id for g in groups if g.name}
-        return [groups_by_name[n.lower()] for n in group_names if n.lower() in groups_by_name]
+        groups = find_groups(sdk, org_id, group_names)
+    groups_by_name = {g.name.lower(): g.id for g in groups if g.name}
+    wanted = [n.strip().lower() for n in group_names]
+    return [groups_by_name[n] for n in wanted if n in groups_by_name]
 
 
 
@@ -919,8 +971,10 @@ def _resolve_user_timezone(api_key: str, org_id: str) -> tuple:
     effective_timezone = None
     try:
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            user = sdk.users.get_current_user_info(org_id)
-            org = sdk.organizations.get_organization(org_id)
+            user, org = read_together(
+                lambda: sdk.users.get_current_user_info(org_id),
+                lambda: sdk.organizations.get_organization(org_id),
+            )
         if org and getattr(org, 'timezone', None):
             effective_timezone = org.timezone
         elif user and getattr(user, 'timezone', None):
@@ -1034,7 +1088,7 @@ Use the returned data to answer follow-up questions about "those tasks" without 
 IMPORTANT: Tallyfy has no urgency or priority field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the has_issues field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue, compare deadline to now.
 
 SCOPE: defaults to ACTIVE tasks only, matching what "what are my tasks?" usually
 means. Pass status="all" for every task, or a filter such as "complete",
@@ -1089,6 +1143,8 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
         status = _normalize_task_status_filter(status) or "active"
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            # Not query_tasks: its `assignees eq me` leaves out the tasks that reach
+            # the member through a group (tallyfy/api-v2#11367, tallyfy/mcp#1665).
             content = fetch_single_page(
                 sdk.tasks.get_my_tasks, org_id,
                 page=page, page_offset=page_offset or 0,
@@ -1105,7 +1161,9 @@ IDENTIFICATION: Provide one of user_id, user_name, or user_email.
 
 CORRECT usage:
 - get_user_tasks(user_id=12345): fastest, no lookup needed
-- get_user_tasks(user_name="Zurly Venom"): resolves name to ID automatically
+- get_user_tasks(user_name="Zurly Venom"): resolves name to ID automatically.
+  A name several members share is refused, because the wrong person's tasks look like
+  a right answer. The refusal lists the members and says who is disabled
 - get_user_tasks(user_email="zurly@example.com"): resolves email to ID automatically
 
 WRONG usage (will fail):
@@ -1120,7 +1178,7 @@ also accepts status="all"/"complete"/etc.
 IMPORTANT: Tallyfy has no "urgent" or "priority" field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the has_issues field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue, compare deadline to now.
 
 PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count.""",
         tags={"tasks", "workflow", "read-only", "user"},
@@ -1175,9 +1233,10 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
             # (#1290), so the old "if not resolved_ids" branch here could no
             # longer fire and was removed rather than left as a guard that
             # cannot run.
-            resolved_user_id = resolve_user_ids(api_key, org_id, names, emails)[0]
+            resolved_user_id = resolve_user_ids(api_key, org_id, names, emails, pass_over_disabled=False)[0]
 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+            # Not query_tasks, for the reason in get_my_tasks.
             content = fetch_single_page(
                 sdk.tasks.get_user_tasks, org_id, resolved_user_id,
                 page=page, page_offset=page_offset or 0,
@@ -1194,8 +1253,8 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
 MANDATORY: You MUST provide either 'process_id', 'run_id', OR 'process_name'. Calling with empty parameters WILL FAIL.
 
 CORRECT usage examples:
-- get_tasks_for_process(process_id="abc123") - when you have the process/run ID
-- get_tasks_for_process(run_id="abc123") - alias for process_id (consistent with other task tools)
+- get_tasks_for_process(process_id="c7d8e9f0a1b2c3d4e5f60718293a4b5c") - when you have the process/run ID
+- get_tasks_for_process(run_id="c7d8e9f0a1b2c3d4e5f60718293a4b5c") - alias for process_id (consistent with other task tools)
 - get_tasks_for_process(process_name="Hiring John Doe") - when you have the process name
 
 WRONG usage (will fail):
@@ -1218,8 +1277,8 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
     @track_tool_execution("get_tasks_for_process")
     @handle_tallyfy_errors("get tasks for process")
     def get_tasks_for_process(
-        process_id: OptionalString = None,
-        run_id: OptionalString = None,
+        process_id: ProcessIdOrName = None,
+        run_id: ProcessIdOrName = None,
         process_name: OptionalString = None,
         status: OptionalString = None,
         sort: OptionalString = None,
@@ -1255,43 +1314,44 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             if process_name and not resolved_process_id:
                 resolved_process_id = _search_process_by_name(sdk, org_id, process_name)
-            result = fetch_single_page(
-                sdk.tasks.get_tasks_for_process,
-                org_id,
-                page=page, page_offset=page_offset or 0,
-                # `taskdata` holds every submitted form-field answer, so stripping it
-                # made the per-task tracker view show WHO has a task but never WHAT
-                # they answered. `step` stays stripped: it is the template-side step
-                # definition, it is large, and it is not an answer. The 25 KB cap in
-                # fetch_single_page still bounds the page.
-                compact_fields=["step"],
-                process_id=resolved_process_id,
-                status=status,
-                sort=sort,
-                owners=owners,
-                groups=groups,
-            )
 
-            process_info = None
-            if resolved_process_id:
+            def read_process_info():
+                """Which process the tasks belong to. Failing to read it never loses the tasks."""
                 try:
-                    runs_list = sdk.tasks.get_organization_runs(org_id)
-                    matching_run = next(
-                        (run for run in runs_list.data if run.id == resolved_process_id), None
-                    )
-                    if matching_run:
-                        process_info = {
-                            "id": matching_run.id,
-                            "name": matching_run.name,
-                            "status": matching_run.status,
-                            "increment_id": matching_run.increment_id,
-                        }
+                    run = sdk.tasks.get_process(org_id, resolved_process_id)
+                    return {
+                        "id": run.id,
+                        "name": run.name,
+                        "status": run.status,
+                        "increment_id": run.increment_id,
+                    }
                 except Exception as e:
                     logger.debug(f"Could not fetch process info for {resolved_process_id}: {e}")
-                    process_info = {
+                    return {
                         "id": resolved_process_id,
                         "name": process_name or "Unknown",
                     }
+
+            result, process_info = read_together(
+                # Not query_tasks: its rows have no form answers (`taskdata`).
+                lambda: fetch_single_page(
+                    sdk.tasks.get_tasks_for_process,
+                    org_id,
+                    page=page, page_offset=page_offset or 0,
+                    # `taskdata` holds every submitted form-field answer, so stripping it
+                    # made the per-task tracker view show WHO has a task but never WHAT
+                    # they answered. `step` stays stripped: it is the template-side step
+                    # definition, it is large, and it is not an answer. The 25 KB cap in
+                    # fetch_single_page still bounds the page.
+                    compact_fields=["step"],
+                    process_id=resolved_process_id,
+                    status=status,
+                    sort=sort,
+                    owners=owners,
+                    groups=groups,
+                ),
+                read_process_info,
+            )
 
         result["process_info"] = process_info
         return ToolResult(content=result, structured_content=None)
@@ -1351,7 +1411,7 @@ get_task.
         deadline: LocalDeadline,
         description: OptionalString = None,
         task_type: OptionalString = None,
-        user_names: Optional[Union[str, List[str]]] = None,
+        user_names: AssigneeNames = None,
         user_emails: Optional[Union[str, List[str]]] = None,
         guest_emails: Optional[Union[str, List[str]]] = None,
         group_names: Optional[List[str]] = None,
@@ -2308,8 +2368,10 @@ CORRECT usage:
 IDENTIFICATION: Provide guest_id or guest_email.
 
 CORRECT usage:
-- get_guest_tasks(guest_id="MITxZa1z2f5d81bb53f1da7c7fa95a2cfec5cbc2"): fastest, no lookup needed
-- get_guest_tasks(guest_email="guest@example.com"): resolves email to guest_id automatically
+- get_guest_tasks(guest_id="MITxZa1z2f5d81bb53f1da7c7fa95a2cfec5cbc2"): the guest_id of get_guest, not the number a guest list gives as 'id'
+- get_guest_tasks(guest_email="guest@example.com"): looks the guest up first
+
+Tallyfy keeps the guest_id of some guests back. By email you still get their tasks, but only those assigned to them directly that you may see. The answer's 'note' says so. status=stalled is refused for them.
 
 WRONG usage (will fail):
 - get_guest_tasks(): NO! Must provide at least one identifier
@@ -2320,9 +2382,13 @@ For the current user's ACTIVE tasks, use get_my_tasks() (no identifier needed).
 IMPORTANT: Tallyfy has no "urgent" or "priority" field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the has_issues field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue, compare deadline to now.
 
-PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count.""",
+Each task's 'description' is a short plain text preview.
+With status=stalled a task has the HTML 'summary' in its place.
+For its form fields and full text use get_task(task_id=..., run_id=...).
+
+PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor as 'cursor', leave 'page_offset' out and keep the other arguments. It is one quick step however long the list is, and the last page has none. meta.total_pages shows total page count, or null when Tallyfy could not count. page=N opens any page. A page far down the list takes longer that way, so narrow a long list with 'status'. status=stalled gives no cursor: use page=2, page=3, etc. there.""",
         tags={"tasks", "workflow", "read-only", "guests"},
         annotations=ToolAnnotations(
             title="Get guest tasks",
@@ -2342,6 +2408,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         status: OptionalString = "all",
         page: PageNumber = 1,
         page_offset: PageOffset = 0,
+        cursor: PageCursor = None,
     ) -> ToolResult:
         """
         Get tasks assigned to the given guest in the organization.
@@ -2349,12 +2416,18 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         Args:
             guest_id: Unique guest identifier string (optional — provide this OR guest_email)
             guest_email: Guest's email address for automatic ID lookup (optional)
-            sort_by: Sort order for tasks, e.g. "newest" (default: "newest")
+            sort_by: "newest" (default), "completed_newest", "deadline", "problems",
+                "delayed", "position", "started_at", "status" or "title". A
+                leading "-" gives descending order. Any other value gives the
+                newest first. With "stalled" in status use only these values,
+                and "-delayed" gives the order of "delayed".
             status: Filter by status, e.g. "all", "active", "complete" (default: "all")
             page: Page number to fetch (1-based, default: 1).
+            cursor: meta.next_cursor of the answer before, in place of page and page_offset.
 
         Returns:
-            Dict with 'data' (list of tasks) and 'meta' (pagination info).
+            Dict with 'data' (list of tasks) and 'meta' (pagination info), and a
+            'note' for a guest whose code the API does not give.
         """
         if guest_id is None and not guest_email:
             raise ToolError(
@@ -2364,17 +2437,45 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
 
         api_key, org_id = get_authenticated_credentials()
 
+        guest: Optional[Guest] = None
         if guest_id is None:
-            # resolve_guest_ids raises naming every email it could not resolve
+            # find_guests raises naming every email it could not resolve
             # (#1290), so the old "if not resolved_ids" branch was unreachable.
-            guest_id = resolve_guest_ids(api_key, org_id, [guest_email])[0]
+            guest = find_guests(api_key, org_id, [guest_email])[0]
+            guest_id = guest.guest_id
 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            content = fetch_single_page(
-                sdk.users.get_guest_tasks, org_id, guest_id,
-                page=page, page_offset=page_offset or 0,
-                compact_fields=["step", "run", "taskdata"],
-                sort_by=sort_by,
-                status=status,
-            )
+            if "stalled" in status.split(","):
+                # The old list has page numbers and gives no cursor.
+                if cursor:
+                    raise cursor_refused()
+                if guest_id is None:
+                    raise ToolError(
+                        f"status=stalled is not available for the guest '{guest_email}'. It is read from the "
+                        "guest's own page, and Tallyfy does not open that page for you. Use another status."
+                    )
+                # Not query_guest_tasks: the engine has no filter for "stalled".
+                content = fetch_single_page(
+                    sdk.users.get_guest_tasks, org_id, guest_id,
+                    page=page, page_offset=page_offset or 0,
+                    compact_fields=["step", "run", "taskdata"],
+                    sort_by=sort_by,
+                    status=status,
+                )
+            else:
+                query = partial(sdk.query_guest_tasks, org_id, guest_id)
+                filter_ = guest_tasks_filter(status)
+                if guest and guest_id is None:
+                    # No code for the guest's own page, so the organization's tasks assigned to them.
+                    query = partial(sdk.query_tasks, org_id)
+                    filter_ = tasks_of_guest(guest.id, filter_)
+                content = query_listing(
+                    query,
+                    columns=GUEST_TASK_COLUMNS,
+                    row=guest_task_row,
+                    sort=guest_task_sort(sort_by),
+                    filter_=filter_,
+                    page=page, page_offset=page_offset, cursor=cursor, whose=guest_id or "",
+                    note=GUEST_WITHOUT_CODE_NOTE if guest_id is None else None,
+                )
             return ToolResult(content=content, structured_content=None)

@@ -355,17 +355,22 @@ TOOL_SCOPES: Dict[str, FrozenSet[str]] = {
     "test_template_scenario": _AUTO_R,
     # tallyfy/mcp#1437. Reads one process, its tasks and its activity feed, and
     # the rules of the template version it launched from, and changes nothing.
-    # Both families, because the answer is about a process AND its rules.
+    # Three families, because the answer is about a process, its tasks AND its
+    # rules, and api-v2 asks a token for the tasks one on tasks/query
+    # (tallyfy/mcp#1929). For a process launched from a retired version it also
+    # reads the template as it is now, which needs mcp.templates.read. That one
+    # is not asked for here, because the tool still answers without it.
     "explain_step_visibility": frozenset(
-        {MCPScopes.PROCESSES_READ, MCPScopes.AUTOMATION_READ}
+        {MCPScopes.PROCESSES_READ, MCPScopes.TASKS_READ, MCPScopes.AUTOMATION_READ}
     ),
     # tallyfy/mcp#1438. Reads a template, the processes running from it with
     # their tasks, and the rules and rule checks of each launched version, and
-    # changes nothing. Three families, because the answer is about a template,
-    # its processes AND their rules. Names are read best effort and are not
+    # changes nothing. Four families, because the answer is about a template,
+    # its processes, their tasks AND their rules. The tasks come from
+    # tasks/query since tallyfy/mcp#1929. Names are read best effort and are not
     # required, so the users family is left out.
     "find_open_tasks_for_step": frozenset(
-        {MCPScopes.TEMPLATES_READ, MCPScopes.PROCESSES_READ, MCPScopes.AUTOMATION_READ}
+        {MCPScopes.TEMPLATES_READ, MCPScopes.PROCESSES_READ, MCPScopes.TASKS_READ, MCPScopes.AUTOMATION_READ}
     ),
     "create_automation_rule": _AUTO_W,
     "update_automation_rule": _AUTO_W,

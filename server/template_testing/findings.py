@@ -6,7 +6,7 @@ Spec 3.6 and section 6.1.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 SEVERITY_ORDER = ("info", "low", "medium", "high")
 SEVERITIES = frozenset(SEVERITY_ORDER)
@@ -21,9 +21,9 @@ UNIVERSAL_CHECKS = frozenset({"unreachable_step", "inert_rule"})
 CONFIDENCE_EXHAUSTIVE = "exhaustive"
 CONFIDENCE_SAMPLED = "not_observed_in_sample"
 
-# The wording a sampled walk may never use. A "never" claim from a sample is the
-# failure mode that would cost this tool its credibility, so it is enforced
-# rather than left to whoever writes the next detail string.
+# The wording a sampled walk may never use. A "never" or an "on every answer" from
+# a sample is the failure mode that would cost this tool its credibility, so it is
+# enforced rather than left to whoever writes the next detail string.
 NEVER_WORDINGS = (
     "can never",
     "never appear",
@@ -33,6 +33,8 @@ NEVER_WORDINGS = (
     "no path",
     "cannot ever",
     "will never",
+    "on every answer",
+    "on any answer",
 )
 
 # Text a person reads (titles, details, summaries, diagram labels) says
@@ -72,6 +74,17 @@ def meets_min_severity(severity: str, minimum: str) -> bool:
     if minimum not in SEVERITIES:
         minimum = "medium"
     return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(minimum)
+
+
+def own_wording(text: str, labels: Iterable[str]) -> str:
+    """A finding's text without the customer's own words, which are not a claim we make.
+
+    The checks write a step title in brackets, and the name of a field or an automation
+    in quotes. Only those forms are taken out, so a step titled "can" hides nothing.
+    """
+    for label in labels:
+        text = text.replace(f"({label})", "()").replace(f"'{label}'", "''")
+    return text
 
 
 def contains_never_wording(text: str) -> bool:

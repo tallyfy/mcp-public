@@ -250,6 +250,10 @@ SUPPORT_SENDS_PER_DAY_ALL = int(os.getenv("SUPPORT_SENDS_PER_DAY_ALL", "30"))
 # short enough that a hold a crash left behind clears itself.
 SUPPORT_SEND_HOLD_SECONDS = 60
 
+# Reads one tool call may have in flight at once (utils/sdk_reads.py
+# read_together). requests keeps 10 connections to a host, so 8 are all reused.
+SDK_READ_THREADS = 8
+
 # ============================================================================
 # Pagination & Result Sizing
 # ============================================================================

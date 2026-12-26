@@ -29,6 +29,16 @@ OrganizationId = Annotated[str, Field(
     examples=["a1b2c3d4e5f6789012345678901234ef"]
 )]
 
+# The second of two calls (utils/confirmations.py, tallyfy/mcp#1948).
+ConfirmationId = Annotated[Optional[str], Field(
+    default=None,
+    description=(
+        "Leave out on the first call. On the second, the id the preview returned, "
+        "sent only after the person said yes to that exact change"
+    ),
+    examples=["pR3v13wId_0a1B2c"]
+)]
+
 # User-related types
 # max_length mirrors api-v2: app/Http/Requests/User/InviteUserRequest.php:12 is
 # 'bail|required|string|email:rfc,dns|max:255|banned_host'. Without it an
@@ -198,6 +208,16 @@ OptionalProcessId = Annotated[Optional[str], Field(
         "This identifies the PROCESS, not the task: never pass the same value here "
         "as task_id. Omit it entirely if you do not have it and it will be looked up."
     ),
+    examples=["c7d8e9f0a1b2c3d4e5f60718293a4b5c"]
+)]
+
+# The same id where the tool takes the process NAME in its place (#1953). There the
+# text above would be wrong: with neither one, nothing is looked up and the call fails.
+ProcessIdOrName = Annotated[Optional[str], Field(
+    default=None,
+    max_length=32,
+    pattern="^(?:[a-f0-9]{32})?$",
+    description="Process (run) ID, as a 32-character hex string. Pass it, or pass process_name.",
     examples=["c7d8e9f0a1b2c3d4e5f60718293a4b5c"]
 )]
 
@@ -498,6 +518,14 @@ UserNameList = Annotated[Optional[List[str]], Field(
     examples=[["John Smith", "Jane Doe"]]
 )]
 
+AssigneeNames = Annotated[Optional[Union[str, List[str]]], Field(
+    description=(
+        "Full or first names of members. A name several members share means the only one "
+        "who is not disabled, else the call is refused and lists them."
+    ),
+    examples=[["John Smith", "Jane Doe"]]
+)]
+
 TagList = Annotated[Optional[List[str]], Field(
     description="List of tags for categorization",
     examples=[["urgent", "quarterly", "finance"]]
@@ -525,6 +553,17 @@ PageOffset = Annotated[Optional[int], Field(
         "true, together with that response's page, to get the rest of that page."
     ),
     examples=[0]
+)]
+
+PageCursor = Annotated[Optional[str], Field(
+    description=(
+        "Goes on where the previous answer ended, in place of 'page' and "
+        "'page_offset'. Leave unset for the first page. Set it only to the "
+        "meta.next_cursor of the previous answer, unchanged. Leave 'page_offset' "
+        "out and keep every other argument as it was. An answer can have fewer "
+        "than 20 rows and still have a next one, so go on with its cursor and "
+        "not with the next page number."
+    ),
 )]
 
 # Date/time types

@@ -10,6 +10,8 @@ API endpoint, subject to:
 - Path validation against the live OpenAPI spec (``tallyfy_spec_cache``).
 - One resolved path is looked up, judged, logged and sent (#1947).
 - Block-list of admin / oauth / metrics surfaces (``tallyfy_endpoint_allowlist``).
+- A write that names people or a right answers with a preview first and runs
+  with the ``confirmation_id`` from it (``utils/confirmations.py``, #1948).
 - Audit logging for every write call.
 
 **Why two tools and not one.** This used to be a single ``tallyfy_api_call``
@@ -87,6 +89,7 @@ Plan: §VIII / §V.4
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -105,7 +108,9 @@ from utils.auth_context import (
     get_mcp_scopes,
     get_user_id_from_token,
 )
+from utils.confirmations import names_access, preview_first
 from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_types import ConfirmationId
 from utils.tallyfy_endpoint_allowlist import check as allowlist_check, resolve_path
 from utils.tallyfy_spec_cache import SPEC_CACHE
 
@@ -382,6 +387,7 @@ async def _execute(
     path: str,
     body: Optional[Dict[str, Any]],
     query: Optional[Dict[str, Any]],
+    confirmation_id: Optional[str] = None,
 ) -> ToolResult:
     """Shared implementation behind both fallback tools.
 
@@ -495,6 +501,20 @@ async def _execute(
             f"Access denied: {gate.reason}. Required scope: {gate.required_scope}"
         )
 
+    sent_body = body if method_u in ("POST", "PUT", "PATCH") else None
+    if gate.is_destructive and names_access(resolved_path, query, sent_body):
+        carried = " and ".join(f"{name} {json.dumps(value, ensure_ascii=False, sort_keys=True)}"
+                               for name, value in (("query", query), ("body", sent_body)) if value)
+        # The ids are in the shared store, whose client blocks, so not on the event loop.
+        preview = await asyncio.to_thread(
+            preview_first, tool_name, org_id,
+            {"method": method_u, "path": resolved_path, "query": query, "body": sent_body},
+            f"Send {method_u} {resolved_path} to the Tallyfy API" + (f" with {carried}." if carried else "."),
+            confirmation_id,
+        )
+        if preview:
+            return preview
+
     # Issue the HTTP call.
     url = f"{TALLYFY_API_BASE_URL}{resolved_path}"
     headers = {
@@ -502,7 +522,7 @@ async def _execute(
         "X-Tallyfy-Client": "APIClient",
         "Accept": "application/json",
     }
-    if body is not None and method_u in ("POST", "PUT", "PATCH"):
+    if sent_body is not None:
         headers["Content-Type"] = "application/json"
 
     try:
@@ -511,7 +531,7 @@ async def _execute(
                 method_u,
                 url,
                 headers=headers,
-                json=body if method_u in ("POST", "PUT", "PATCH") else None,
+                json=sent_body,
                 params=query,
             )
     except httpx.RequestError as e:
@@ -610,12 +630,13 @@ def register_api_fallback_tool(mcp):
         description=(
             "WRITE FALLBACK. Issues a POST, PUT, PATCH or DELETE against any "
             "Tallyfy REST API endpoint when no specific tool fits. This tool "
-            "CHANGES OR DELETES DATA and is marked destructive, so each call "
-            "is confirmed with the user. To read, use tallyfy_api_read. A "
-            "specific tool (create_*, update_*, delete_*) is the better fit "
-            "whenever one matches.\n\n"
-            "The body argument is raw JSON for the endpoint; shape it per the "
-            "Tallyfy API docs. Every call here is audit-logged.\n\n"
+            "CHANGES OR DELETES DATA, so each call is confirmed with the user. "
+            "To read, use tallyfy_api_read.\n\n"
+            "A write that names members, groups, an owner, a role or a permission "
+            "answers with a preview: after the person's yes, send the same call "
+            "with its confirmation_id.\n\n"
+            "Shape the JSON body per the API docs. Every call is "
+            "audit-logged.\n\n"
             f"{_SHARED_RULES}\n\n"
             "EXAMPLE PATHS (illustrative; confirm against the live spec):\n"
             "- POST /organizations/{org}/runs (launch a process)\n"
@@ -638,6 +659,7 @@ def register_api_fallback_tool(mcp):
         path: ApiCallPath,
         body: ApiCallBody = None,
         query: ApiCallQuery = None,
+        confirmation_id: ConfirmationId = None,
     ) -> ToolResult:
         """Fallback: POST/PUT/PATCH/DELETE an arbitrary Tallyfy API endpoint."""
         return await _execute(
@@ -646,4 +668,5 @@ def register_api_fallback_tool(mcp):
             path=path,
             body=body,
             query=query,
+            confirmation_id=confirmation_id,
         )

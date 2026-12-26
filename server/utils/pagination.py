@@ -115,15 +115,24 @@ def shape_page(
     page: int,
     page_offset: int = 0,
     compact_fields: Optional[List[str]] = None,
+    has_more: Optional[bool] = None,
+    next_cursor: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a listing tool's result from one page of already serialized rows.
 
     This is the second half of ``fetch_single_page``, split out so a listing
     that reads its rows somewhere other than an SDK list method (the api-v2
-    table query engine, #1660) returns exactly the same shape: the same
-    ``meta`` keys, the same ``page_offset`` rule and the same byte cap with
-    its ``_truncated`` marker. ``total`` and ``total_pages`` are None when
-    api-v2 did not say, and are reported as such.
+    table query engine, #1660) returns the same shape: the same ``meta``
+    keys, the same ``page_offset`` rule and the same byte cap with its
+    ``_truncated`` marker. The arguments below that ``fetch_single_page`` does not
+    pass add their own key. ``total`` and ``total_pages`` are None when
+    api-v2 did not say, and are reported as such. ``has_more``, whether rows
+    follow this page, is reported only then, because a total already says it.
+
+    ``next_cursor`` asks for the page after this one. ``meta`` names it only when this
+    page was not cut, so a caller cannot go on and miss the rest. ``note`` tells the
+    caller what the rows leave out. It counts toward the byte cap like the rest.
     """
     if compact_fields:
         for record in serialized:
@@ -146,11 +155,15 @@ def shape_page(
         "page": page,
         "total_pages": total_pages,
     }
+    if total is None and has_more is not None:
+        meta["has_more"] = has_more
     if page_offset:
         meta["page_offset"] = page_offset
 
     def build(n: int) -> Dict[str, Any]:
         result: Dict[str, Any] = {"data": rows[:n], "meta": dict(meta, returned=n)}
+        if note:
+            result["note"] = note
         if n < len(rows):
             next_offset = page_offset + n
             result["meta"].update(truncated=True, next_page_offset=next_offset)
@@ -160,6 +173,8 @@ def shape_page(
                 f"this response. Call again with page={page} and "
                 f"page_offset={next_offset} for them."
             )
+        elif next_cursor:
+            result["meta"]["next_cursor"] = next_cursor
         return result
 
     if not rows or _encoded_len(build(len(rows))) <= MAX_RESULT_BYTES:

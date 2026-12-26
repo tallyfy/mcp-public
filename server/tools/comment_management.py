@@ -23,6 +23,8 @@ from utils.fastmcp_types import (
     TaskId,
     UserIdList,
 )
+from utils.query_engine import member_id
+from utils.query_lists import find_members, one_member
 from utils.sdk_client import TallyfySDK
 from utils.sdk_serializer import compact_result, serialize_dataclass
 
@@ -70,13 +72,14 @@ logger = logging.getLogger(__name__)
 #   @<numeric_id>           e.g. @20059                      -> by id
 #   @<email>                e.g. @zurly@example.com          -> by email
 #   @"Display Name"         e.g. @"Zurly Nike"               -> by full name
-#   @<username>             e.g. @zurly                      -> by username
 #   <span … data-id="…">    Froala mention HTML (id read, span left intact)
 #
 # The parser is lenient: malformed tokens (``@@invalid``) and tokens that
-# resolve to nobody are silently left in the comment body unchanged. No
-# mentions found means no org-users API call is made (the lookup is opt-in
-# based on the body content).
+# resolve to nobody are silently left in the comment body unchanged, and so is
+# a username (``@zurly``): GET users-list never sent one and the members query
+# has no such column.
+# Only an email or a quoted name costs an API call, and it asks for those
+# members alone.
 
 # HTML mention span (Froala tribute) — extract data-id attribute.
 _HTML_MENTION_RE = re.compile(
@@ -88,8 +91,7 @@ _HTML_MENTION_RE = re.compile(
 # do not break subsequent token parsing).
 _QUOTED_NAME_RE = re.compile(r'@"([^"\n]+)"')
 
-# @<email> — must come before @<username> because the email pattern subsumes
-# the username pattern. Negative-lookbehind avoids matching the second @ in
+# @<email>. Negative-lookbehind avoids matching the second @ in
 # pre-tokens like ``user@example.com`` or already-extracted @[uid] markup.
 _EMAIL_RE = re.compile(
     r'(?<![\w@])@([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b'
@@ -98,9 +100,6 @@ _EMAIL_RE = re.compile(
 # @<numeric_id> — 4 to 10 digits (long enough to discourage matching small
 # unrelated counts, short enough to stay within plausible user_id space).
 _USER_ID_RE = re.compile(r'(?<![\w@])@(\d{4,10})\b')
-
-# @<username> — alphanumeric token with allowed punctuation `._-`.
-_USERNAME_RE = re.compile(r'(?<![\w@])@([A-Za-z][\w._\-]*)\b')
 
 # @[<user_id>] — the canonical markup api-v2 actually reads. None of the
 # rewrite patterns above can match inside it (each requires the character
@@ -173,6 +172,11 @@ def _resolve_mentions(content: str, sdk, org_id: str) -> tuple:
     A failure to resolve any individual token is silent — the comment is
     posted with whatever IDs we did manage to resolve, and unresolved tokens
     remain in the body as plain text (matching native Tallyfy behaviour).
+
+    A full name that several members have raises ToolError before anything is
+    posted, because the mention would notify one of them by chance. When only one
+    of them is not disabled, the name means that one (``one_member``). A member
+    stored with a stray space between the names is not among them, see find_members.
     """
     if not _has_mention_token(content):
         return content, []
@@ -214,53 +218,41 @@ def _resolve_mentions(content: str, sdk, org_id: str) -> tuple:
 
     content = _USER_ID_RE.sub(_sub_user_id, content)
 
-    # The remaining patterns (email, quoted name, username) need the org
-    # users index to translate text -> integer ID. Build it lazily — we only
-    # pay the API cost when there is at least one such token in the body.
-    needs_directory = bool(
-        _EMAIL_RE.search(content)
-        or _QUOTED_NAME_RE.search(content)
-        or _USERNAME_RE.search(content)
-    )
-    if not needs_directory:
+    # The two remaining patterns name a member by email or by full name. Only
+    # the members named are read, and only when there is such a token.
+    emails = _EMAIL_RE.findall(content)
+    names = _QUOTED_NAME_RE.findall(content)
+    if not emails and not names:
         return _finish(content, _spans, resolved), resolved
 
     try:
-        users_list = sdk.users.get_organization_users_list(org_id)
-        users = getattr(users_list, "data", None) or []
+        members = find_members(sdk, org_id, emails=emails, names=names)
     except Exception:
         logger.warning(
-            "Failed to fetch org users list for @mention resolution on org %s",
+            "Failed to look up members for @mention resolution on org %s",
             org_id,
             exc_info=True,
         )
         return _finish(content, _spans, resolved), resolved
 
-    by_email: dict = {}
-    by_username: dict = {}
+    by_email = {(member.email or "").lower(): member_id(member.id) for member in members}
     by_full_name: dict = {}
-    for u in users:
-        uid = getattr(u, "id", None)
-        if uid is None:
-            continue
-        email = (getattr(u, "email", "") or "").lower()
-        username = (getattr(u, "username", "") or "").lower()
-        first = (getattr(u, "first_name", "") or "").strip()
-        last = (getattr(u, "last_name", "") or "").strip()
-        if email:
-            by_email.setdefault(email, uid)
-        if username:
-            by_username.setdefault(username, uid)
-        full = f"{first} {last}".strip().lower()
-        if full:
-            by_full_name.setdefault(full, uid)
+    for name in names:
+        wanted = name.strip().lower()
+        member = one_member(
+            name,
+            [m for m in members if m.name and m.name.lower() == wanted],
+            "The comment was not saved. Ask the person which one they mean, then write "
+            "@<email> or @[<id>] in place of the name.",
+        )
+        if member:
+            by_full_name[wanted] = member_id(member.id)
 
     def _sub_from(index: dict, key_fn):
         """Build a re.sub callback that rewrites a resolvable token to markup."""
 
         def _repl(m):
-            key = key_fn(m.group(1))
-            uid = index.get(key) if key is not None else None
+            uid = index.get(key_fn(m.group(1)))
             if uid is None:
                 # Unresolvable — leave the token exactly as the author wrote it.
                 return m.group(0)
@@ -275,14 +267,6 @@ def _resolve_mentions(content: str, sdk, org_id: str) -> tuple:
     # 5. @"Display Name"
     content = _QUOTED_NAME_RE.sub(
         _sub_from(by_full_name, lambda t: t.strip().lower()), content
-    )
-
-    # 6. @<username> — last because the email and quoted-name patterns subsume
-    # it; running it earlier would rewrite the local part of an @email token.
-    # Purely numeric tokens were already handled by _USER_ID_RE above.
-    content = _USERNAME_RE.sub(
-        _sub_from(by_username, lambda t: t.lower() if not t.isdigit() else None),
-        content,
     )
 
     return _finish(content, _spans, resolved), resolved
@@ -408,16 +392,17 @@ Optional:
   This server adds no default; omit it and guests will NOT see the comment.
 - 'sent_to': numeric user IDs to @mention. Look up IDs via get_organization_users first.
 
-@MENTIONS: notification fires ONLY on @[<id>] markup in the stored body; the id may be a
-user id or a group id (a group notifies every member). 'sent_to' is rendered into the body
-as that, and you may write mentions into 'content': @[20059], @20059, @alice@acme.com,
-@"Alice Smith" and @alice all normalise to @[20059]. An unresolvable token stays plain text
-and notifies nobody, so prefer a numeric ID. A mention only NOTIFIES and usually grants no
-access, so never report that it did; a +email@domain mention DOES add an assignee.
+@MENTIONS: notification fires ONLY on @[<id>] markup in the stored body; the id is of
+a user or a group (a group notifies every member). 'sent_to' is rendered into the body as
+that. In 'content', @[20059], @20059, @alice@acme.com and @"Alice Smith" all normalise to
+@[20059]. A full name several members share means the only one not disabled, else nothing
+is saved. An unknown one stays text and a bare username notifies nobody, so prefer an ID.
+A mention only NOTIFIES and usually grants no access, so never report that it did;
+a +email@domain mention DOES add an assignee.
 
-LABEL='resolve' SEMANTICS (issue #172):
+LABEL='resolve' SEMANTICS:
 - If the task HAS an unresolved label='problem' thread, this clears that flag via the resolve endpoint, matching the native app. Pass 'run_id' to avoid an extra lookup.
-- If it has NO open problem flag, label='resolve' is cosmetic only. The comment is stored with the label but nothing is cleared. A WARNING is logged so that is visible.
+- If it has NO open problem flag, label='resolve' is cosmetic only. The comment is stored with the label but nothing is cleared.
 - To clear a specific known problem thread without a separate comment, call resolve_task_issues(task_id, thread_id) directly: unambiguous, and returns the outcome.
 
 CORRECT usage:
@@ -581,7 +566,7 @@ CORRECT usage:
 
     @mcp.tool(
         name="update_task_comment",
-        description="Update an existing comment on a task. REQUIRED: 'task_id', 'comment_id', and 'content' (new text). Optional: 'run_id' (pass if available), 'label', 'state', 'sent_to' (list of numeric user IDs to @mention, rendered into the body as @[<user_id>] markup, which is what notifies them; you can also write @[20059] / @20059 / @alice@acme.com / @\"Alice Smith\" / @alice directly in 'content' and it is normalised for you).",
+        description="Update an existing comment on a task. REQUIRED: 'task_id', 'comment_id', and 'content' (new text). Optional: 'run_id' (pass if available), 'label', 'state', 'sent_to' (list of numeric user IDs to @mention, rendered into the body as @[<user_id>] markup; you can also write @[20059] / @20059 / @alice@acme.com / @\"Alice Smith\" directly in 'content' and it is normalised for you, but a full name several members share means the only one not disabled, else nothing is saved, and a bare username notifies nobody). An edit usually does not notify the members it @mentions. A +email@domain mention still adds an assignee. To notify someone, use add_task_comment.",
         tags=["tasks", "comments", "threads", "write", "collaboration"],
         annotations=ToolAnnotations(
             title="Update task comment",
@@ -619,8 +604,9 @@ CORRECT usage:
                 "escalation" never blocks completion and never changes the process status.
             state: Visibility: "open" | "hide-for-guests" | "collapsed" (optional)
             sent_to: List of numeric user IDs to @mention (optional). Rendered into
-                the body as @[<user_id>] markup — the API has no request-side
-                sent_to parameter, body markup is what notifies.
+                the body as @[<user_id>] markup, because the API has no request-side
+                sent_to parameter. The API notifies a mentioned member of a new comment,
+                and of an edit only when it changes the label to "improvement".
 
         Returns:
             Updated comment object

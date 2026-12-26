@@ -21,8 +21,9 @@ steps and no rules fails ``assert_is_template_document`` below.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Vocabulary, mirrored from api-v2. See spec 2.1 and 2.2.
@@ -115,6 +116,30 @@ def short_conditionable_type(value: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Somebody who can be on a step, as (kind, id): ("users", "12"), ("guests", "a@b.com") or
+# ("groups", id). When an automation takes them from a form field or a step it is that one,
+# as ("Prerun", id), because the template does not hold the answer.
+Person = Tuple[str, str]
+_KINDS_WITH_A_NAME = ("users", "guests", "groups")
+
+# Whoever has a role, owns the step or starts the process, or an AI. The template puts them
+# on the step and names nobody.
+SOMEBODY: Person = ("somebody", "")
+
+
+def _all_named(who: AbstractSet[Person]) -> bool:
+    return all(kind in _KINDS_WITH_A_NAME for kind, _ in who)
+
+
+def people(users: Any = (), guests: Any = (), groups: Any = ()) -> FrozenSet[Person]:
+    """The three lists that api-v2 keeps of who is on a step, as one (BaseAssignees.php)."""
+    return frozenset(
+        (kind, str(who).lower())
+        for kind, listed in zip(_KINDS_WITH_A_NAME, (users, guests, groups))
+        for who in _as_tuple(listed)
+    )
+
+
 @dataclass(frozen=True)
 class FieldDef:
     """A kick-off field (Prerun) or a step form field (Capture)."""
@@ -181,6 +206,12 @@ class StepDef:
             or _is_set(self.ai_assigned)
         )
 
+    def who_starts_on_it(self) -> FrozenSet[Person]:
+        """The people the template puts on this step."""
+        named = people(self.assignees, self.guests, self.groups)
+        others = replace(self, assignees=(), guests=(), groups=()).has_static_assignee()
+        return named | {SOMEBODY} if others else named
+
     @property
     def deadline_anchor(self) -> Optional[str]:
         """The step id this step's deadline counts from, or None.
@@ -206,6 +237,8 @@ class ConditionDef:
     logic: str
     position: int
     column_contains_name: Optional[str] = None
+    # answer -> whether it meets this condition (``evaluate_field_condition``)
+    answers_read: Dict[Any, bool] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -216,7 +249,21 @@ class ActionDef:
     target_step_id: str
     position: int
     deadline: Optional[tuple] = None  # (value, unit, option), hashable
-    has_assignees: bool = False
+    names: FrozenSet[Person] = frozenset()  # who an assignment puts on or takes off
+
+    def who_is_left_on(self, before: FrozenSet[Person]) -> FrozenSet[Person]:
+        """Who is on a step after this assignment, when ``before`` were on it.
+
+        An unassign takes off the people and groups it names and leaves everybody else
+        (BaseAction::applyAssignmentActionOnTarget, AssignableTrait::removeAssignees).
+        Nobody known only by a form field is taken off here, because that is not sure.
+        """
+        if self.action_verb == "unassign":
+            return before - {who for who in self.names if _all_named({who})}
+        if self.action_verb == "clear_assignees":
+            return frozenset()
+        put_on = self.names or frozenset({SOMEBODY})
+        return put_on if self.action_verb == "assign_only" else before | put_on
 
     @property
     def is_escalation(self) -> bool:
@@ -258,6 +305,19 @@ class AutomationDef:
         return not self.conditions or not self.actions
 
     @property
+    def waits_for_an_unknown_event(self) -> bool:
+        """Whether a step has to do something that no walk plays out.
+
+        api-v2 ``master`` has ``deadline_overdue``, which a timer sets off while the step
+        is still open (StepCondition::isDeadlineOverdue). ``production`` does not know it,
+        so there it never holds. The walk can be wrong about such an automation either way.
+        """
+        return any(
+            c.conditionable_type == CONDITIONABLE_STEP and c.operation not in STEP_OPERATIONS
+            for c in self.conditions
+        )
+
+    @property
     def has_prerun_condition(self) -> bool:
         """AutomatedAction::hasPrerunRules(), AutomatedAction.php:166-171."""
         return any(c.conditionable_type == CONDITIONABLE_PRERUN for c in self.conditions)
@@ -291,6 +351,40 @@ class TemplateDoc:
     @property
     def prerun_ids(self) -> Set[str]:
         return {f.id for f in self.fields.values() if f.kind == "prerun"}
+
+    @cached_property
+    def who_starts_on(self) -> Dict[str, FrozenSet[Person]]:
+        """step -> the people the template itself puts on it."""
+        return {step.id: step.who_starts_on_it() for step in self.steps}
+
+    @cached_property
+    def unsure_who_is_left(self) -> Set[str]:
+        """The steps that an unassign takes people off, and nobody can say which from here.
+
+        It names them by a form field, or the step can have somebody that no name is known of.
+        """
+        who = dict(self.who_starts_on)
+        taken_off = set()
+        for auto in self.automations:
+            for action in auto.actions if not auto.archived_at else ():
+                if action.action_type != "assignment" or action.target_step_id not in who:
+                    continue
+                if action.action_verb == "unassign":
+                    taken_off.add(action.target_step_id)
+                    who[action.target_step_id] |= action.names
+                else:
+                    who[action.target_step_id] |= action.who_is_left_on(frozenset())
+        return {step_id for step_id in taken_off if not _all_named(who[step_id])}
+
+    def shown_only_by_an_archived_automation(self) -> Set[str]:
+        """Steps hidden at launch that no automation which is switched on shows.
+
+        This engine never runs an archived automation, but api-v2 hides its steps at launch
+        and nothing in its code skips the automation itself (Checklist.php:529,
+        AutomatedAction.php:187). So nothing certain can be said of these steps.
+        """
+        live = [auto for auto in self.automations if not auto.archived_at]
+        return self.hidden_at_launch() - replace(self, automations=live).hidden_at_launch()
 
     def hidden_at_launch(self) -> Set[str]:
         """Default visibility is DERIVED. There is no ``hidden`` column (spec 2.4).
@@ -397,6 +491,19 @@ def _option_labels(raw: Any) -> tuple:
         elif opt is not None:
             out.append(str(opt))
     return tuple(out)
+
+
+def _who_it_names(raw_action: Dict[str, Any]) -> FrozenSet[Person]:
+    """Who an assignment action names, or the form field or step it takes them from."""
+    if raw_action.get("actionable_id"):
+        source = short_conditionable_type(raw_action.get("actionable_type"))
+        return frozenset({(source, str(raw_action["actionable_id"]))})
+    named = raw_action.get("assignees")
+    if not isinstance(named, dict):
+        return frozenset()
+    # The older name of the list, as BaseAssignees::newFromArray reads it.
+    users = named.get("users", named.get("assignees"))
+    return people(users, named.get("guests"), named.get("groups"))
 
 
 def assert_is_template_document(doc: Any) -> None:
@@ -557,7 +664,7 @@ def parse_template(doc: Dict[str, Any]) -> TemplateDoc:
                         if isinstance(dl, dict)
                         else None
                     ),
-                    has_assignees=bool(a.get("assignees")),
+                    names=_who_it_names(a),
                 )
             )
         automations.append(

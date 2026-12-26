@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import urllib.parse
+from functools import partial
 from typing import Annotated, Any, Dict, List, Optional
 
 import httpx
@@ -27,6 +28,7 @@ from utils.fastmcp_types import (
 )
 from utils.pagination import fetch_single_page
 from utils.sdk_client import TallyfySDK
+from utils.sdk_reads import read_together
 from utils.sdk_serializer import compact_search_all_buckets, serialize_dataclass
 
 logger = logging.getLogger(__name__)
@@ -95,7 +97,7 @@ def _fill_in_run_ids(
     capped = len(needs_fillin) > RUN_ID_FILLIN_CAP
     targets = needs_fillin[:RUN_ID_FILLIN_CAP]
 
-    for item in targets:
+    def fill_in(item: Dict[str, Any]) -> None:
         task_id = item["id"]
         try:
             task = sdk.tasks.get_standalone_task(org_id, task_id)
@@ -110,6 +112,7 @@ def _fill_in_run_ids(
                 exc,
             )
 
+    read_together(*(partial(fill_in, item) for item in targets))
     return capped
 
 SearchTypesList = Annotated[Optional[List[str]], Field(

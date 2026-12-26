@@ -2,6 +2,10 @@
 
 Spec: tallyfy/mcp#997. Queue entry: tallyfy/work-queue#923.
 
+A path is one set of answers and step outcomes, with the steps completed in the
+order the template lists them. ``order.py`` says what another order could change,
+so nothing is called certain on the word of one order (tallyfy/mcp#1960).
+
 The engine is a **pure function** from one template document to a findings list.
 No SDK object, no HTTP client, no LLM, no clock, no randomness. That is what lets
 the same engine run inside an MCP tool, inside a CLI, and inside a test, and it is

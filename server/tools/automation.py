@@ -5,10 +5,12 @@ Tools for managing template automation rules and analysis
 
 import json
 import logging
+from typing import Annotated
 
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
+from pydantic import Field
 from tallyfy import TallyfyError
 
 from metrics import track_tool_execution
@@ -19,7 +21,7 @@ from template_testing.engine import (
     run_scenario,
     test_template_document,
 )
-from template_testing.mermaid import render_mermaid
+from template_testing.mermaid import render_mermaid, steps_to_mark
 from template_testing.references import orphaned_reference_ids
 from template_testing.walk import DEFAULT_MAX_ASSIGNMENTS
 from tools.template_mapping_validation import (
@@ -44,7 +46,7 @@ from utils.fastmcp_types import (
     TemplateId,
 )
 from utils.sdk_client import TallyfySDK
-from utils.sdk_reads import required_list
+from utils.sdk_reads import read_together, required_list
 from utils.sdk_serializer import (
     MAX_RESULT_BYTES,
     _encoded_len,
@@ -55,6 +57,13 @@ from utils.sdk_serializer import (
 from utils.template_outline import outline_automation_read
 
 logger = logging.getLogger(__name__)
+
+# How many paths a call may walk for each independent group of automations. The
+# default is also the most: with no upper bound, a call with 10**12 built every
+# combination of the answers in memory and took the shared server down for every
+# organization (tallyfy/mcp#1700). No description here, because one would replace
+# the docstring's `Args:` entry.
+MaxAssignments = Annotated[int, Field(ge=1, le=DEFAULT_MAX_ASSIGNMENTS)]
 
 
 def _bounded_automation_read(
@@ -1752,26 +1761,35 @@ REQUIRED: 'template_id'. Never call without it.""",
     @mcp.tool(
         name="test_template",
         description=(
-            "Test a template BEFORE anyone runs it. Walks every path through the "
-            "template internally and reports PROBLEMS, not paths: a step no answer "
-            "can ever reach, an automation that can never fire, two automations fighting "
-            "over one step, a visible step with nobody assigned, a path where the process "
+            "Test a template BEFORE anyone runs it. Walks every set of answers through "
+            "the template internally, completing the steps in the order it lists them, "
+            "and reports PROBLEMS, not paths: a step no answer "
+            "can ever reach, a step that automations hide on every answer, "
+            "an automation that can never fire, two automations fighting "
+            "over one step or one overriding the other, a visible step with nobody "
+            "assigned, a path where the process "
             "gets stuck, an automation pointing at something deleted, a deadline counted "
             "from a step that may not happen, a condition waiting for a dropdown answer that "
             "no longer exists, and a start date that is set but ignored. "
             "USE THIS when someone asks whether a template works, why a step never "
             "appears, why nobody was assigned, or before publishing a template. "
             "REQUIRED: 'template_id' (32-character hex). "
-            "OPTIONAL: 'max_assignments' (default 50000) bounds the walk; "
-            "'min_severity' is one of info|low|medium|high and defaults to medium. "
+            "OPTIONAL: 'max_assignments' (default 50000, which is also the most) bounds "
+            "the walk; 'min_severity' is one of info|low|medium|high and defaults to medium. "
             "RETURNS: 'summary' (one paragraph for a non-engineer), 'coverage', "
-            "'findings' and 'counts'. "
-            "READ 'coverage.exhaustive' FIRST. When it is false the template was too "
-            "large to walk completely, an empty findings list means 'nothing found in "
-            "what was tested' rather than 'no problems', and no finding will claim "
-            "anything can NEVER happen. Raise 'max_assignments' to walk more. "
-            "Each finding carries 'witness', the answers that produce it, in field "
-            "labels rather than ids. Read-only: it changes nothing."
+            "'findings', 'counts' and 'mermaid', a diagram with a step nobody ever sees in "
+            "red and a reported step that people may still see in amber. "
+            "'high' means shown on a path or proved for all of them. "
+            "READ 'coverage.exhaustive' FIRST. When it is false the template could "
+            "not be walked completely, and an empty findings list means 'nothing found in "
+            "what was tested' rather than 'no problems'. If you set 'max_assignments' "
+            "lower, raise it to walk more. One call also has a limit over all its walks, so "
+            "a very large template stays a sample. "
+            "Each finding's own 'confidence' says how sure it is. With 'exhaustive' "
+            "everything that matters to it was tested, so it may say NEVER even when other "
+            "parts could not be. With 'not_observed_in_sample' only some paths were. "
+            "'witness' is one set of answers that shows the problem, in field labels rather "
+            "than ids, or null when no single set can. Read-only: it changes nothing."
         ),
         tags=["automation", "analysis", "template", "testing", "read-only"],
         annotations=ToolAnnotations(
@@ -1787,7 +1805,7 @@ REQUIRED: 'template_id'. Never call without it.""",
     @handle_tallyfy_errors("test template")
     def test_template(
         template_id: TemplateId,
-        max_assignments: int = DEFAULT_MAX_ASSIGNMENTS,
+        max_assignments: MaxAssignments = DEFAULT_MAX_ASSIGNMENTS,
         min_severity: str = "medium",
     ) -> GenericDict:
         """
@@ -1795,7 +1813,7 @@ REQUIRED: 'template_id'. Never call without it.""",
 
         Args:
             template_id: Template ID (REQUIRED - 32-character hex string)
-            max_assignments: Cap on paths walked per independent group of automations
+            max_assignments: Cap on paths walked per independent group of automations (1 to 50000)
             min_severity: Lowest severity to return (info|low|medium|high)
 
         Returns:
@@ -1803,8 +1821,10 @@ REQUIRED: 'template_id'. Never call without it.""",
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            document = _fetch_template_document(sdk, org_id, template_id)
-            plan_state = _read_plan_state(sdk, org_id)
+            document, plan_state = read_together(
+                lambda: _fetch_template_document(sdk, org_id, template_id),
+                lambda: _read_plan_state(sdk, org_id),
+            )
             try:
                 report = test_template_document(
                     document,
@@ -1814,22 +1834,22 @@ REQUIRED: 'template_id'. Never call without it.""",
                 )
             except NotATemplateDocument as exc:
                 raise ToolError(str(exc))
-            dead = [
-                step_id
-                for finding in report["findings"]
-                if finding["check"] == "unreachable_step"
-                for step_id in finding["step_ids"]
-            ]
-            report["mermaid"] = render_mermaid(document, dead_step_ids=dead)
+            report["mermaid"] = render_mermaid(document, *steps_to_mark(report["findings"]))
             return ToolResult(content=report, structured_content=None)
 
     @mcp.tool(
         name="test_template_scenario",
         description=(
             "Answer 'what happens if...' for one template WITHOUT running it. Give the "
-            "answers you care about and it reports which steps appear, which stay "
-            "hidden, who is assigned, which automations fire, and any problems on those "
-            "answers. "
+            "answers you care about and it reports which steps appear, which are "
+            "hidden, which automations fire, and any problems on those "
+            "answers. A step counts as hidden when an automation hides it, or when it "
+            "waits for an automation to show it and none does. When one automation shows "
+            "a step and another hides it, the last one to run decides. At launch that is "
+            "the later one in the template's list. After launch no order is fixed: people "
+            "complete steps in any order, and a step completed before an automation hides "
+            "it stays. Not tried: an answer that is changed later, and a person reopening a "
+            "step when no automation waits for that. "
             "USE THIS for a specific question such as what happens when a request is "
             "declined; use test_template for a whole-template health check. "
             "REQUIRED: 'template_id' (32-character hex) and 'answers'. "
@@ -1838,11 +1858,16 @@ REQUIRED: 'template_id'. Never call without it.""",
             "too. Matching ignores case. An unknown label FAILS and lists the labels "
             "this template has, rather than being ignored. "
             "ANSWERS MAY BE PARTIAL, and that is the useful case: fields you leave out "
-            "are still explored, and every step is labelled 'certain' when the answer "
-            "holds however those fields are filled in, or 'depends_on' naming the "
-            "fields that decide it. "
-            "OPTIONAL: 'max_assignments' (default 50000) bounds the walk; check "
-            "'coverage.exhaustive'. Read-only: it changes nothing and launches nothing."
+            "are still explored. Every step is labelled 'certain' when it holds for all "
+            "of them in every order, 'depends_on' naming what decides it (a field, how a "
+            "step ends, the order, or an archived automation), or 'sampled' when not "
+            "every path could be tested and the tested ones agree. "
+            "'assigned' says whether the template itself puts somebody on the step, and "
+            "leaves out what automations assign or take off. "
+            "'rules_that_fire' lists the automations that fire when the steps are completed "
+            "in the order the template lists them. In another order others may fire. "
+            "OPTIONAL: 'max_assignments' (default 50000, which is also the most) bounds "
+            "the walk; check 'coverage.exhaustive'. Read-only: it changes nothing and launches nothing."
         ),
         tags=["automation", "analysis", "template", "testing", "read-only"],
         annotations=ToolAnnotations(
@@ -1859,7 +1884,7 @@ REQUIRED: 'template_id'. Never call without it.""",
     def test_template_scenario(
         template_id: TemplateId,
         answers: GenericDict,
-        max_assignments: int = DEFAULT_MAX_ASSIGNMENTS,
+        max_assignments: MaxAssignments = DEFAULT_MAX_ASSIGNMENTS,
     ) -> GenericDict:
         """
         Report what a template does under one set of answers.
@@ -1867,11 +1892,11 @@ REQUIRED: 'template_id'. Never call without it.""",
         Args:
             template_id: Template ID (REQUIRED - 32-character hex string)
             answers: Field label (or id) to answer. May be partial.
-            max_assignments: Cap on paths walked per independent group of automations
+            max_assignments: Cap on paths walked per independent group of automations (1 to 50000)
 
         Returns:
-            Dictionary with the steps, their certainty, the automations that fire
-            (the rules_that_fire key) and findings
+            Dictionary with the steps, their certainty, the automations that fire in
+            the order listed (the rules_that_fire key) and findings
         """
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:

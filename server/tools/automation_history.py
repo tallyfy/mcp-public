@@ -18,15 +18,19 @@ Where each fact comes from, all measured on staging 2026-09-29:
   feed row per rule evaluation: ``type`` ``execution`` and ``verb`` ``executed``
   or ``execution_fail``. ``audit_state`` holds the automation id, its alias,
   each condition with the value it expects and ``isMet``, and the actions it
-  took keyed by task id. The feed endpoint cannot filter on those verbs today
-  (``GetActivitiesRequest`` closes ``verb`` and ``type`` to other values;
-  tallyfy/api-v2#10997 adds them), so the run's feed is paged and filtered here.
-  Its default sort is newest first, so a page cap drops the OLDEST checks and
-  keeps the latest one per rule, which is the one this tool reports.
-* **The steps.** ``GET runs/{run}/tasks`` includes hidden tasks
-  (``status: auto-skipped``) and gives each task's ``step_id``, which is the id
-  space automation targets use. All 32 targets on the staging copy of the
-  purchase request matched a task.
+  took keyed by task id. The feed is asked for those rows only
+  (``type=execution``, tallyfy/api-v2#10997); an API that refuses the filter is
+  asked for the whole feed, and the rows are picked out here (tallyfy/mcp#1936).
+  Its default sort is newest first, so a page cap drops the OLDEST checks. The
+  tool reports the latest check of each rule among the rows it read. A rule last
+  checked before those rows looks like one never checked, so the answer says
+  when the cap was hit.
+* **The steps.** ``POST tasks/query`` with ``process eq <run>`` lists the
+  hidden tasks too (``status: auto-skipped``), and only the tasks the caller may
+  see. A row names its step by alias, and an automation names its target by step
+  id, so ``match_tasks_to_steps`` turns one into the other. Both stay the same
+  across the versions of a template. It read ``GET runs/{run}/tasks``, which
+  carries the step id and every form answer, until tallyfy/mcp#1929.
 
 Two things the record does NOT hold, and the tool says so rather than guessing:
 
@@ -43,12 +47,13 @@ after an assignee rule changes: which processes already running still hold that
 step open, who has it now, and could an old rule still move it. Read on api-v2
 ``origin/master`` 86687df3 and ``origin/production`` 0e89c240 on 2026-10-06:
 
-* ``GET runs?checklist_id=`` filters on ``runs.blueprint_timeline``
-  (``Run::scopeChecklist``), so it returns processes launched from EVERY version
-  of the template. ``active`` and ``problem`` are separate status scopes.
-* A task's ``step_id`` and a step's ``id`` are both timeline ids
-  (``TaskTransformer``, ``StepTransformer``), which stay the same across
-  versions, so one step id finds its task in a process of any version.
+* ``template eq`` on ``POST runs/query`` filters on ``runs.blueprint_timeline``,
+  as ``GET runs?checklist_id=`` did until tallyfy/mcp#1929, so it returns
+  processes launched from EVERY version of the template.
+* A step's id and its alias stay the same across versions, and a task keeps the
+  alias of its step, so ``step eq <alias>`` on ``POST tasks/query`` finds the
+  step's task in a process of any version. The tasks come in a second read,
+  100 processes a call, because a process row does not hold them.
 * Launching freezes the version (``core.run_starting``), so a rule edited today
   lives in a new version and never reaches a running process.
 * ``Task\\ApplyRules`` and ``ApplyRulesWithPrerunConditions`` skip an automation
@@ -57,20 +62,23 @@ step open, who has it now, and could an old rule still move it. Read on api-v2
   later completion and, if the task is still open, set its assignees
   (``BaseAction::applyAssignmentActionOnTarget``).
 * The feed filter ``type=execution&verb=executed`` exists on api-v2 master since
-  c2727ed4 (#11092) and answers 422 where it does not, so the tool falls back to
-  paging the whole feed. Either read stops when the call's time budget runs
+  c2727ed4 (#11092) and on production too (read at 31926bf0 on 2026-12-23).
+  Where it does not, the API answers 422 and the tool falls back to paging the
+  whole feed. Either read stops when the call's time budget runs
   out, and that process is then reported as not checked (tallyfy/mcp#1520).
 """
 
 import logging
 import time
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from tallyfy import TallyfyError, TallyfyUnexpectedResponseError
+from tallyfy.models import TaskQueryRow
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
@@ -82,6 +90,8 @@ from utils.fastmcp_types import (
     StepId,
     TemplateId,
 )
+from utils.query_engine import all_of, exact_count, member_id
+from utils.query_lists import all_rows, assignees_by_kind, rows_by_id, where
 from utils.response_sanitizer import sanitize_for_user_text
 from utils.sdk_client import TallyfySDK
 from utils.sdk_reads import required_list
@@ -97,9 +107,11 @@ logger = logging.getLogger(__name__)
 # answered 100 rows and total_pages 2.
 PAGE_SIZE = 100
 
-# Bounds on how much one call reads: 2,000 feed rows and 1,000 tasks. The feed
-# is newest first, so hitting its cap loses the oldest checks and keeps the
-# latest per rule. The result says when either cap was hit.
+# Bounds on how much one call reads: 2,000 feed rows and 1,000 tasks. Where the
+# feed is asked for rule checks only, those are 2,000 rule checks. The feed
+# is newest first, so hitting its cap loses the oldest checks. An answer says
+# when either cap was hit. A task past the task cap that the caller asks about
+# is read by itself (``read_asked_task``).
 MAX_FEED_PAGES = 20
 MAX_TASK_PAGES = 10
 
@@ -146,6 +158,14 @@ LIMITS = [
     "not the value that was read at the time.",
     "Hiding a step at launch because a show rule targets it writes no record.",
 ]
+
+TASKS_NOT_LISTED = (
+    "Tallyfy listed none of this process's tasks for this account, so its steps are not counted, "
+    "and a rule may show a step by its step id or leave its name out. An account can be allowed "
+    "to open a process and not to list its tasks, such as a Tallyfy support user who is not an "
+    "administrator of the organization, on a process with a read limit. A process that has no "
+    "task looks the same."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +283,8 @@ class OutOfTime(Exception):
 
 
 def _read_pages(fetch: Callable[[int], Any], what: str, max_pages: int,
-                deadline: Optional[float] = None) -> Tuple[List[dict], bool, Optional[int]]:
-    """Every row of a paginated read, whether the read was complete, and the total.
+                deadline: Optional[float] = None) -> Tuple[List[dict], bool]:
+    """Every row of a paginated read, and whether the read was complete.
 
     ``fetch(page)`` is one public SDK call for that page, asking for
     ``PAGE_SIZE`` rows, that returns a page object with ``data`` (models) and
@@ -280,7 +300,6 @@ def _read_pages(fetch: Callable[[int], Any], what: str, max_pages: int,
     it has passed; ``OutOfTime`` is raised instead (tallyfy/mcp#1520).
     """
     rows: List[dict] = []
-    total: Optional[int] = None
     page = 1
     while True:
         if deadline is not None and time.monotonic() >= deadline:
@@ -294,44 +313,177 @@ def _read_pages(fetch: Callable[[int], Any], what: str, max_pages: int,
                 f"Page {page} of {what} came back without a page count, so whether "
                 f"more pages exist cannot be told."
             )
-        if isinstance(meta.total, int):
-            total = meta.total
         if page >= total_pages:
-            return rows, True, total
+            return rows, True
         if page >= max_pages:
-            return rows, False, total
+            return rows, False
         page += 1
 
 
-def read_run_tasks(sdk, org_id: str, process_id: str) -> Tuple[List[dict], bool]:
-    """Every task in the run, hidden ones included, and whether all were read."""
-    rows, complete, _total = _read_pages(
-        lambda page: sdk.tasks.get_tasks_for_process(
-            org_id, process_id=process_id, page=page, per_page=PAGE_SIZE,
-            without_pagination=None,
-        ),
-        f"the tasks of process {process_id}",
-        MAX_TASK_PAGES,
+def read_run_tasks(sdk, org_id: str, run: Dict[str, Any]) -> Tuple[List[dict], bool]:
+    """Every task in the run the caller may see, hidden ones included, and
+    whether all were read. ``match_tasks_to_steps`` adds each one's ``step_id``."""
+    conditions = [where("process", "eq", run["id"])]
+    if run.get("archived_at"):
+        # An archived process lists its tasks only when archived ones are asked for.
+        conditions.append(where("archived", "eq", True))
+    rows, complete = all_rows(
+        partial(sdk.query_tasks, org_id),
+        max_pages=MAX_TASK_PAGES,
+        columns=["title", "status", "step", "is_oneoff_task"],
+        sort=[{"column": "position", "dir": "asc"}],
+        filter_=all_of(conditions),
     )
-    return rows, complete
+    return [
+        {
+            "id": row.id,
+            "title": row.title,
+            "status": row.status,
+            # A one-off task can carry an alias of its own, which is no step's.
+            "step_alias": None if row.is_oneoff_task else row.step,
+            "step_id": None,
+        }
+        for row in rows
+    ], complete
 
 
-def read_automation_checks(sdk, org_id: str, process_id: str,
-                           deadline: Optional[float] = None) -> Tuple[List[dict], bool, Optional[int]]:
-    """The run's activity feed, filtered to rule evaluations.
+def _task_refused(task_id: str, process_id: str) -> ToolError:
+    """For a task that is not in the whole list, and for one that api-v2 will not give alone.
+    Neither says whether the task is in another process or hidden from this account."""
+    return ToolError(
+        f"Task {task_id} could not be read. It is not in process {process_id}, or this account "
+        "may not see it. get_tasks_for_process lists the tasks in a process."
+    )
 
-    Returns the evaluation rows, whether the WHOLE feed was read, and how many
-    feed rows exist in total. With ``deadline``, raises ``OutOfTime`` rather
-    than read a page after it.
+
+def read_asked_task(sdk, org_id: str, process_id: str, task_id: str) -> dict:
+    """One task by itself, as ``read_run_tasks`` returns it and with its ``step_id``.
+
+    For a task the caller asks about that the list does not show, though it can
+    still be in the process: the list stopped at its cap, or it holds nothing.
+    api-v2 lets a Tallyfy support user open any process and read a task in it
+    (``RunAccess``). It lists the tasks of a process with a read limit only for
+    administrators, its owner, the person who started it, the people the limit
+    names and anyone with a task in it that is not hidden (``TaskVisibility``).
     """
-    rows, complete, total = _read_pages(
+    try:
+        task = sdk.tasks.get_task(org_id, process_id, task_id)
+    except TallyfyError as exc:
+        if getattr(exc, "status_code", None) not in (403, 404):
+            raise
+        raise _task_refused(task_id, process_id)
+    return {
+        "id": task.id,
+        "title": task.title,
+        "status": task.status,
+        "step_alias": None if task.is_oneoff_task else task.alias,
+        "step_id": None if task.is_oneoff_task else task.step_id,
+    }
+
+
+#: Tasks read one at a time to learn their step, per call of explain_step_visibility.
+MAX_SINGLE_TASK_READS = 10
+
+
+def match_tasks_to_steps(sdk, org_id: str, run: Dict[str, Any], tasks: List[dict],
+                         task_id: Optional[str]) -> int:
+    """Put each task's ``step_id`` on it, and count the steps in the answer that match no task.
+
+    The aliases come from the launched version's steps. A retired version comes
+    back without them, so they come from the template as it is now, in one more
+    read. That does not have a step deleted since then, and a caller who may
+    not read the template gets no step at all. Reading one task by itself gives
+    its step id, so tasks are then read that way, the one the caller asked
+    about first, until every step in the answer is found.
+    """
+    version = run.get("checklist") or {}
+    missing = _steps_in_the_answer(version, task_id)
+    steps = version.get("steps") or []
+    if missing and not steps:
+        steps = _steps_of_current_version(sdk, org_id, run)
+    step_ids = {s["alias"]: s.get("id") for s in steps if s.get("alias")}
+    missing -= set(step_ids.values())
+    for task in tasks:
+        # read_asked_task already gave its task the step id.
+        task["step_id"] = task["step_id"] or step_ids.get(task["step_alias"])
+    missing -= {task["step_id"] for task in tasks}
+
+    unknown = [t for t in tasks if t["step_alias"] and not t["step_id"]]
+    unknown.sort(key=lambda t: t["id"] != task_id)
+    for task in unknown[:MAX_SINGLE_TASK_READS]:
+        if missing or task["id"] == task_id:
+            task["step_id"] = sdk.tasks.get_task(org_id, run["id"], task["id"]).step_id
+            missing.discard(task["step_id"])
+    # When every task's step is known, a step still missing has no task in this process.
+    return len(missing) if any(not t["step_id"] for t in unknown) else 0
+
+
+def _steps_in_the_answer(version: Dict[str, Any], task_id: Optional[str]) -> Set[str]:
+    """The ids of the steps the rules act on. The answer about one task also names the
+    steps in the conditions of a rule that was never checked, so then those too."""
+    rules = [rule for rule in version.get("automated_actions") or [] if isinstance(rule, dict)]
+    steps = {
+        action.get("target_step_id")
+        for rule in rules for action in rule.get("then_actions") or [] if isinstance(action, dict)
+    }
+    if task_id:
+        steps |= {
+            condition.get("conditionable_id")
+            for rule in rules for condition in rule.get("conditions") or []
+            if isinstance(condition, dict)
+            and str(condition.get("conditionable_type") or "").lower() == "step"
+        }
+    return {step for step in steps if step}
+
+
+def _steps_of_current_version(sdk, org_id: str, run: Dict[str, Any]) -> List[dict]:
+    """The steps of the template as it is now, or none when the caller may not
+    read it or it is deleted. The rules are still explained without them."""
+    try:
+        template = sdk.templates.get_template(org_id, template_id=run.get("checklist_id"), with_="steps")
+    except TallyfyError as exc:
+        if getattr(exc, "status_code", None) not in (403, 404):
+            raise
+        logger.info("Could not read the current steps of template %s: %s", run.get("checklist_id"), exc)
+        return []
+    steps = (model_document(template) or {}).get("steps") if template is not None else None
+    return [s for s in steps or [] if isinstance(s, dict)]
+
+
+def _read_feed(sdk, org_id: str, process_id: str, deadline: Optional[float] = None,
+               **filters: Any) -> Tuple[List[dict], bool]:
+    """The run's activity feed, newest first, and whether all of it was read.
+
+    ``filters`` go to ``get_activity_feed``. The feed's own total is not passed
+    on: with tallyfy/api-v2#11920 the API counts only a few pages past the page
+    asked for, so it is not the number of entries. With ``deadline``, raises
+    ``OutOfTime`` rather than read a page after it.
+    """
+    return _read_pages(
         lambda page: sdk.activity_feeds.get_activity_feed(
-            org_id, entity_type="run", entity_id=process_id, page=page, per_page=PAGE_SIZE,
+            org_id, entity_type="run", entity_id=process_id, page=page, per_page=PAGE_SIZE, **filters,
         ),
         f"the activity feed of process {process_id}",
         MAX_FEED_PAGES,
         deadline,
     )
+
+
+def read_automation_checks(sdk, org_id: str, process_id: str) -> Tuple[List[dict], bool]:
+    """The run's rule checks, and whether all of them were read.
+
+    The feed is asked for rule checks only. When the API refuses that with a
+    4xx, the whole feed is read instead, so the answer, or the error, is the one
+    that read gives. A 429 refuses the pace and not the filter, so it is raised.
+    """
+    try:
+        rows, complete = _read_feed(sdk, org_id, process_id, type_="execution")
+    except TallyfyError as exc:
+        status = getattr(exc, "status_code", None) or 0
+        if not 400 <= status < 500 or status == 429:
+            raise
+        logger.info("The rule checks of process %s were refused, reading its whole feed: %s", process_id, exc)
+        rows, complete = _read_feed(sdk, org_id, process_id)
     checks = [
         r for r in rows
         if _first(r.get("type")) == "execution"
@@ -339,7 +491,7 @@ def read_automation_checks(sdk, org_id: str, process_id: str,
         and r["audit_state"].get("automation_id")
         and r.get("auditable_id") in (None, process_id)
     ]
-    return checks, complete, total
+    return checks, complete
 
 
 # ---------------------------------------------------------------------------
@@ -765,10 +917,14 @@ def _compact_for_whole_process(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict],
-                      *, feed_complete: bool = True, feed_total: Optional[int] = None,
-                      tasks_complete: bool = True,
+                      *, feed_complete: bool = True, tasks_complete: bool = True,
+                      tasks_listed: bool = True, targets_gone: int = 0,
                       task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Assemble the answer. Pure, so the unit tests drive it with recorded bodies."""
+    """Assemble the answer. Pure, so the unit tests drive it with recorded bodies.
+
+    ``tasks_listed`` is False when the list of the process's tasks came back
+    empty. ``tasks`` can still hold the one asked about then.
+    """
     version = _Version(run, tasks)
     latest = latest_checks(checks)
     document = version.document
@@ -810,26 +966,36 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         )
     if not feed_complete:
         result["limits"].append(
-            f"Only the newest {PAGE_SIZE * MAX_FEED_PAGES} of {feed_total} activity entries "
-            "were read. The latest check of each rule is in that window; older checks are not."
+            "The search for this process's rule checks stopped after the newest "
+            f"{PAGE_SIZE * MAX_FEED_PAGES} entries, and there are more. Older rule checks are not "
+            "counted, and a rule last checked before those entries is shown as never checked."
         )
     if not tasks_complete:
         result["limits"].append(
-            f"Only the first {PAGE_SIZE * MAX_TASK_PAGES} tasks of this process were read."
+            f"Only the first {PAGE_SIZE * MAX_TASK_PAGES} tasks of this process were listed."
         )
-    if version.automations and not checks:
+    if not tasks_listed:
+        result["limits"].append(TASKS_NOT_LISTED)
+    if targets_gone:
+        result["limits"].append(
+            f"{targets_gone} of the steps these rules name could not be matched to a task, so a "
+            "rule shows each one by its step id or leaves its name out."
+        )
+    if version.automations and not checks and feed_complete:
         result["limits"].append(
             "No rule check is recorded for this process at all. Tallyfy checks rules, "
             "and hides show-rule steps at launch, only on Pro plans and trials."
+        )
+    elif version.automations and not checks:
+        result["limits"].append(
+            f"None of the newest {PAGE_SIZE * MAX_FEED_PAGES} entries is a rule check of this "
+            "process. Older entries were not read, and a rule check may be among them."
         )
 
     if task_id:
         task = version.task_by_id.get(task_id)
         if task is None:
-            raise ToolError(
-                f"Task {task_id} is not a task in process {run.get('id')}. "
-                "get_tasks_for_process lists the tasks in a process."
-            )
+            raise _task_refused(task_id, run["id"])
         step_id = task.get("step_id")
         hidden = task.get("status") == HIDDEN_STATUS
         targeting = [a for a in version.automations if version.verbs_on_step(a, step_id)]
@@ -890,8 +1056,11 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         "rules_that_fired_at_latest_check": sum(
             1 for e in entries if e["latest_check"]["outcome"] == "executed"
         ),
-        "hidden_steps": sum(1 for t in tasks if t.get("status") == HIDDEN_STATUS),
-        "steps": len(tasks),
+        # Unknown and not 0 when Tallyfy listed no task.
+        "hidden_steps": (
+            sum(1 for t in tasks if t.get("status") == HIDDEN_STATUS) if tasks_listed else None
+        ),
+        "steps": len(tasks) if tasks_listed else None,
     }
     result["evaluation"] = EVALUATIONS_RECORDED if entries else NO_EVALUATION
     result["rules_never_checked"] = [a.get("automated_alias") for a in unchecked]
@@ -907,13 +1076,12 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
 # Open tasks for one step across the running processes (tallyfy/mcp#1438)
 # ---------------------------------------------------------------------------
 
-#: Process statuses still in motion. A ``problem`` process is running with a
-#: problem reported. api-v2 filters each with its own scope, so they are read
-#: one status at a time.
-STATUSES_IN_MOTION = ("active", "problem")
+#: Process statuses still in motion. A ``problem`` or ``issue`` process is
+#: running with a problem or an issue reported.
+STATUSES_IN_MOTION = ("active", "problem", "issue")
 
-#: Up to 500 processes per status. The result says when this cap was hit.
-MAX_RUN_PAGES = 5
+#: Up to 1,000 processes, the newest first. The result says when this cap was hit.
+MAX_RUN_PAGES = 10
 
 OPEN_TASK_STATUSES = frozenset({"not-started", "in-progress"})
 COMPLETED_STATUS = "completed"
@@ -968,49 +1136,64 @@ def read_template_with_steps(sdk, org_id: str, template_id: str) -> Dict[str, An
     return template
 
 
-def read_processes_in_motion(sdk, org_id: str, template_id: str) -> Tuple[List[dict], bool, int]:
-    """Running processes launched from any version of the template, with their tasks.
+def read_processes_in_motion(sdk, org_id: str, template_id: str,
+                             step_alias: str) -> Tuple[List[dict], bool, Optional[int]]:
+    """Running processes launched from any version of the template, each with its
+    ``tasks`` for one step.
 
-    ``with=tasks`` carries every task except hidden ones (``Run::tasks`` drops
-    ``auto-skipped``), which is all an open-task question needs. A row whose
-    template or status does not match what was asked for is dropped here, so a
-    filter api-v2 stopped honouring cannot widen the answer.
+    Also whether every running process was read, and how many there are, None
+    when api-v2 could not count them. A row whose template or status does not
+    match what was asked for is dropped here, so a filter api-v2 stopped
+    honouring cannot widen the answer.
     """
-    processes: List[dict] = []
-    seen: Set[str] = set()
-    complete = True
-    total = 0
-    for status in STATUSES_IN_MOTION:
-        rows, done, count = _read_pages(
-            lambda page, status=status: sdk.tasks.get_organization_runs(
-                org_id, per_page=PAGE_SIZE, page=page, with_data="tasks",
-                checklist_id=template_id, status=status,
-            ),
-            f"the {status} processes of template {template_id}",
-            MAX_RUN_PAGES,
-        )
-        complete = complete and done
-        total += count if isinstance(count, int) else len(rows)
-        for row in rows:
-            run_id = row.get("id")
-            if (
-                run_id and run_id not in seen
-                and row.get("checklist_id") == template_id
-                and row.get("status") == status
-            ):
-                seen.add(run_id)
-                processes.append(row)
-    return processes, complete, total
+    query_runs = partial(sdk.query_runs, org_id)
+    in_motion = all_of([
+        where("template", "eq", template_id),
+        where("status", "in", list(STATUSES_IN_MOTION)),
+    ])
+    rows, complete = all_rows(
+        query_runs,
+        max_pages=MAX_RUN_PAGES,
+        columns=["name", "template", "status"],
+        sort=[{"column": "started_at", "dir": "desc"}],
+        filter_=in_motion,
+    )
+    processes = {
+        row.id: {"id": row.id, "name": row.name, "status": row.status, "tasks": []}
+        for row in rows
+        if row.status in STATUSES_IN_MOTION
+        and row.template is not None and row.template.id == template_id
+    }
+    for task in rows_by_id(
+        partial(sdk.query_tasks, org_id),
+        processes,
+        column="process",
+        also=[where("step", "eq", step_alias)],
+        columns=["title", "status", "process", "deadline", "assignees"],
+    ):
+        process = processes.get(task.process.id) if task.process is not None else None
+        if process is not None:
+            process["tasks"].append(_open_task_fields(task))
+    if complete:
+        total: Optional[int] = len(processes)
+    else:
+        total = exact_count(query_runs(columns=[], page_size=1, count="exact", filter_=in_motion).meta)
+    return list(processes.values()), complete, total
 
 
-def _tasks_for_step(process: Dict[str, Any], step_id: str) -> List[dict]:
-    tasks = _unwrap(process.get("tasks"))
-    if not isinstance(tasks, list):
-        return []
-    return [
-        t for t in tasks
-        if isinstance(t, dict) and t.get("step_id") == step_id and not t.get("archived_at")
-    ]
+def _open_task_fields(task: TaskQueryRow) -> Dict[str, Any]:
+    owners = assignees_by_kind(task)
+    return {
+        "id": task.id,
+        "title": task.title,
+        "status": task.status,
+        "deadline": task.deadline,
+        "owners": {
+            "users": [member_id(u.id) for u in owners["users"]],
+            "guests": [g.label for g in owners["guests"]],
+            "groups": [g.id for g in owners["groups"]],
+        },
+    }
 
 
 def read_launched_version(sdk, org_id: str, process_id: str) -> Optional[Dict[str, Any]]:
@@ -1042,28 +1225,21 @@ def read_executed_automations(sdk, org_id: str, process_id: str,
     call. The verb and type are checked here either way.
 
     Both reads stop at ``deadline`` and raise ``OutOfTime``. The whole-feed
-    read is the one that needs it: production api-v2 refuses the filter, so
-    there a process with a long feed costs up to 20 pages, about 1.1 seconds
-    each on staging (tallyfy/mcp#1520).
+    read is the one that needs it: a process with a long feed costs up to 20
+    pages, about 1.1 seconds each on staging (tallyfy/mcp#1520).
     """
     if state.get("feed_filter", True):
         try:
-            rows, complete, _total = _read_pages(
-                lambda page: sdk.activity_feeds.get_activity_feed(
-                    org_id, entity_type="run", entity_id=process_id,
-                    type_="execution", verb="executed", page=page, per_page=PAGE_SIZE,
-                ),
-                f"the executed rules of process {process_id}",
-                MAX_FEED_PAGES,
-                deadline,
+            rows, complete = _read_feed(
+                sdk, org_id, process_id, deadline, type_="execution", verb="executed"
             )
             return _executed_automation_ids(rows, process_id), complete
         except TallyfyError as exc:
             if getattr(exc, "status_code", None) != 422:
                 raise
             state["feed_filter"] = False
-    checks, complete, _total = read_automation_checks(sdk, org_id, process_id, deadline)
-    return _executed_automation_ids(checks, process_id), complete
+    rows, complete = _read_feed(sdk, org_id, process_id, deadline)
+    return _executed_automation_ids(rows, process_id), complete
 
 
 def _buckets(raw: Any) -> Dict[str, list]:
@@ -1280,7 +1456,7 @@ def _rule_warning(names: List[str], effects: List[str]) -> str:
     )
 
 
-def _open_tasks_in_order(processes: List[dict], step_id: str) -> List[Tuple[dict, dict]]:
+def _open_tasks_in_order(processes: List[dict]) -> List[Tuple[dict, dict]]:
     """Every open task for the step, as ``(process, task)``, in a fixed order.
 
     Sorted by process name, then process id and task id, so two calls list the
@@ -1290,7 +1466,7 @@ def _open_tasks_in_order(processes: List[dict], step_id: str) -> List[Tuple[dict
     pairs = [
         (process, task)
         for process in processes
-        for task in _tasks_for_step(process, step_id)
+        for task in process["tasks"]
         if task.get("status") in OPEN_TASK_STATUSES
     ]
     return sorted(pairs, key=lambda pair: (
@@ -1342,7 +1518,7 @@ def _open_task_entry(process: Dict[str, Any], task: Dict[str, Any],
 
 
 def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: List[dict], *,
-                            processes_complete: bool, processes_total: int,
+                            processes_complete: bool, processes_total: Optional[int],
                             rule_checks: Dict[str, Dict[str, Any]], names: _Names,
                             checks_stopped: bool, offset: int = 0) -> Dict[str, Any]:
     """Assemble the answer for one page of open tasks, starting at ``offset``.
@@ -1362,7 +1538,7 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
     completed = 0
     not_open = 0
     for process in processes:
-        tasks = _tasks_for_step(process, step_id)
+        tasks = process["tasks"]
         if any(t.get("status") in OPEN_TASK_STATUSES for t in tasks):
             continue
         if tasks and all(t.get("status") == COMPLETED_STATUS for t in tasks):
@@ -1370,7 +1546,7 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
         else:
             not_open += 1
 
-    pairs = _open_tasks_in_order(processes, step_id)
+    pairs = _open_tasks_in_order(processes)
     total = len(pairs)
     entries = [
         _open_task_entry(process, task, rule_checks.get(process["id"]), names)
@@ -1402,8 +1578,8 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
             )
         if not processes_complete:
             limits.append(
-                f"Only the first {PAGE_SIZE * MAX_RUN_PAGES} running processes of each "
-                f"status were read, of {processes_total}."
+                f"Only the newest {PAGE_SIZE * MAX_RUN_PAGES} running processes were read"
+                + (", and there are more." if processes_total is None else f", of {processes_total}.")
             )
         if checks_stopped:
             limits.append(
@@ -1441,14 +1617,18 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
     """
     deadline = started + OPTIONAL_READS_BUDGET_SECONDS
     template = read_template_with_steps(sdk, org_id, template_id)
-    if not any(s.get("id") == step_id for s in template["steps"]):
+    step = next((s for s in template["steps"] if s.get("id") == step_id), None)
+    if step is None:
         raise ToolError(
             f"Step {step_id} is not a step of the template {_quoted(template.get('title'))}. "
             "get_template_steps lists its steps and their ids."
         )
-    processes, complete, total = read_processes_in_motion(sdk, org_id, template_id)
+    if not step.get("alias"):
+        # Without it no task can be found, which would read as "nothing is open".
+        raise TallyfyUnexpectedResponseError(f"Step {step_id} came back without its alias")
+    processes, complete, total = read_processes_in_motion(sdk, org_id, template_id, step["alias"])
 
-    pairs = _open_tasks_in_order(processes, step_id)
+    pairs = _open_tasks_in_order(processes)
     if offset and offset >= len(pairs):
         raise ToolError(
             f"offset={offset} is past the end: this step has {len(pairs)} open tasks "
@@ -1591,15 +1771,21 @@ def register_automation_history_tools(mcp):
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             run = read_run_with_version(sdk, org_id, process_id)
-            tasks, tasks_complete = read_run_tasks(sdk, org_id, process_id)
-            checks, complete, total = read_automation_checks(sdk, org_id, process_id)
+            tasks, tasks_complete = read_run_tasks(sdk, org_id, run)
+            tasks_listed = bool(tasks)
+            whole_list = tasks_listed and tasks_complete
+            if task_id and not whole_list and all(t["id"] != task_id for t in tasks):
+                tasks.append(read_asked_task(sdk, org_id, process_id, task_id))
+            targets_gone = match_tasks_to_steps(sdk, org_id, run, tasks, task_id)
+            checks, complete = read_automation_checks(sdk, org_id, process_id)
         result = build_explanation(
             run,
             tasks,
             checks,
             feed_complete=complete,
-            feed_total=total,
             tasks_complete=tasks_complete,
+            tasks_listed=tasks_listed,
+            targets_gone=targets_gone,
             task_id=task_id or None,
         )
         return ToolResult(content=result, structured_content=None)
@@ -1613,7 +1799,7 @@ def register_automation_history_tools(mcp):
             "32-character hex; the step id as get_template_steps returns it). OPTIONAL: "
             "'offset', the number of open tasks to skip, 0 by default.\n\n"
             "A task is open when it is not started or in progress, and a process counts as "
-            "running when it is active or has a problem reported. Processes where the task is "
+            "running when it is active or has a problem or an issue reported. Processes where the task is "
             "completed, hidden, or missing from the version they launched from are counted in "
             "'summary' and not listed.\n\n"
             "Each process runs the automation rules of the template version it launched from, "

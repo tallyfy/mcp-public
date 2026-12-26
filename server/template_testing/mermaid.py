@@ -7,7 +7,7 @@ STYLED, never written as prose inside a node.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from template_testing.document import CONDITIONABLE_PRERUN, TemplateDoc, parse_template
 
@@ -49,12 +49,33 @@ def _edge_label(doc: TemplateDoc, rule) -> str:
     return _escape(" / ".join(parts)) or "automation"
 
 
-def render_mermaid(raw: Dict[str, Any], dead_step_ids: Optional[Iterable[str]] = None) -> str:
+def steps_to_mark(findings: Iterable[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
+    """The steps that ``render_mermaid`` marks dead, and those that it marks maybe.
+
+    Only high says that nobody ever sees the step. People may see the others.
+    """
+    unreachable = [f for f in findings if f["check"] == "unreachable_step"]
+    dead = [i for f in unreachable if f["severity"] == "high" for i in f["step_ids"]]
+    maybe = [i for f in unreachable if f["severity"] != "high" for i in f["step_ids"]]
+    return dead, maybe
+
+
+def render_mermaid(
+    raw: Dict[str, Any],
+    dead_step_ids: Optional[Iterable[str]] = None,
+    maybe_step_ids: Optional[Iterable[str]] = None,
+) -> str:
     """One node per step, labelled ``position. title``.
 
-    A SOLID edge is "completing this shows that". A DOTTED edge is a hide, or a
-    step nothing ever shows. Unreachable steps carry the ``dead`` class, which is
-    the whole point of the picture.
+    A SOLID edge is "completing this shows that". A DOTTED edge is a hide, or the words
+    that only an archived automation shows a step.
+
+    Two classes mark a step that the test reported, and no step has both:
+
+    - ``dead``, red: nobody sees this step on any path. That is proved.
+    - ``maybe``, amber: every path walked left it hidden, and that does not prove that
+      nobody sees it. People may, for a while, or in another order, or on a path that was
+      not walked, or because an archived automation shows it.
     """
     doc = parse_template(raw)
     dead: Set[str] = set(dead_step_ids or ())
@@ -76,7 +97,6 @@ def render_mermaid(raw: Dict[str, Any], dead_step_ids: Optional[Iterable[str]] =
                 f"    {_node(index_of[left.id])} --> {_node(index_of[right.id])}"
             )
 
-    reached: Set[str] = set()
     for rule in doc.automations:
         if rule.archived_at:
             continue
@@ -96,23 +116,26 @@ def render_mermaid(raw: Dict[str, Any], dead_step_ids: Optional[Iterable[str]] =
             # the two halves are written out rather than derived.
             if act.action_verb == "show":
                 head, tail = "--", "-->"
-                reached.add(act.target_step_id)
             else:
                 head, tail = "-.", ".->"
             origin = _node(index_of[sources[0]]) if sources else "Start"
             lines.append(f'    {origin} {head} "{label}" {tail} {target}')
 
-    for step_id in sorted(dead, key=lambda s: index_of.get(s, 0)):
-        if step_id in index_of and step_id not in reached:
-            lines.append(
-                f'    Start -. "no automation ever shows this" .-> {_node(index_of[step_id])}'
-            )
+    needs_an_archived_one = doc.shown_only_by_an_archived_automation()
+    for step in doc.steps:
+        if step.id in needs_an_archived_one:
+            words = "only an archived automation shows this"
+            lines.append(f'    Start -. "{words}" .-> {_node(index_of[step.id])}')
 
     lines.append("")
     lines.append(
         "    classDef dead fill:#fde8e8,stroke:#c81e1e,stroke-width:2px,color:#7f1d1d;"
     )
-    styled = [_node(index_of[s]) for s in dead if s in index_of]
-    if styled:
-        lines.append(f"    class {','.join(styled)} dead;")
+    lines.append(
+        "    classDef maybe fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#78350f;"
+    )
+    for name, step_ids in (("dead", dead), ("maybe", set(maybe_step_ids or ()) - dead)):
+        styled = [_node(index_of[step.id]) for step in doc.steps if step.id in step_ids]
+        if styled:
+            lines.append(f"    class {','.join(styled)} {name};")
     return "\n".join(lines)

@@ -719,9 +719,9 @@ class AutomationRuleUpdateData(_Payload):
 class TemplateUpdateData(_Payload):
     """`update_template.template_data`: the metadata fields to change.
 
-    `users` and `groups` REPLACE rather than append, so `[]` clears every
-    permission. The tool re-sends the stored sets when you omit them, because
-    api-v2 reads an absent key as "detach everyone".
+    `users` and `groups` are who a new process is assigned to. They REPLACE
+    rather than append, so `[]` clears them. The tool re-sends the stored sets
+    when you omit them (rule 15 in REFERENCE/claude-md/tool-contract-rules.md).
     """
 
     title: str = Field(default=None)
@@ -782,9 +782,11 @@ class TemplateUpdateData(_Payload):
     kickoff_title: str = Field(default=None, description="Heading on the kickoff form")
     kickoff_description: str = Field(default=None)
     users: List[int] = Field(
-        default=None, description="FULL replacement list of member ids who may access it"
+        default=None, description="FULL replacement list of the member ids a new process is assigned to"
     )
-    groups: List[str] = Field(default=None, description="FULL replacement list of group ids")
+    groups: List[str] = Field(
+        default=None, description="FULL replacement list of the group ids a new process is assigned to"
+    )
 
 
 # ---------------------------------------------------------------------------

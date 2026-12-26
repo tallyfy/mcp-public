@@ -62,6 +62,34 @@ FIELD_TYPE_ALIASES = {
     "member_picker": "assignees_form",
 }
 
+# Field kinds the Tallyfy app offers that are a stored type plus a rule. The app's
+# Phone field is a short text whose `field_validation` holds "phone" (tallyfy/api-v2#12919;
+# client-v2 `field-templates.ts`), so a caller asking for a phone field gets exactly that
+# (tallyfy/mcp#1900). Not in FIELD_TYPE_ALIASES on purpose: `task_management.py` reads that
+# map for one-off task fields, where an alias would drop the rule and make a plain short text.
+FIELD_KIND_RULES = {"phone": ("text", "phone")}
+
+# One sentence every field tool's description carries, so they cannot drift apart.
+PHONE_FIELD_NOTE = (
+    'PHONE: "phone" is saved as text with field_validation ["phone"]; answers are + then '
+    "7 to 15 digits, as +447911123456."
+)
+
+
+def _apply_field_kind(field_data):
+    """Store a kind the app offers, such as phone, as its type plus its rule.
+
+    Keeps any other rules the caller sent and never adds the kind's rule twice.
+    """
+    kind = field_data.get("field_type") if isinstance(field_data, dict) else None
+    if not isinstance(kind, str) or kind not in FIELD_KIND_RULES:
+        return
+    field_type, rule = FIELD_KIND_RULES[kind]
+    rules = field_data.get("field_validation") or []
+    rules = [rules] if isinstance(rules, str) else list(rules)
+    field_data["field_type"] = field_type
+    field_data["field_validation"] = rules if rule in rules else [*rules, rule]
+
 
 # The ONLY `field_data` keys that can reach Tallyfy on a STEP form field. Both SDK
 # builders copy exactly these out of the payload and DROP everything else:
@@ -445,18 +473,18 @@ def register_form_fields_tools(mcp):
 
 REQUIRED: 'template_id', 'step_id', and 'field_data' (dict).
 
-SUPPORTED `field_type` ENUM (9 values, must be one of these exactly):
-  - `text`           single-line text input
-  - `textarea`       multi-line text input (free-form notes)
-  - `date`           date picker (yyyy-mm-dd)
-  - `dropdown`       single-select from a list of options
-  - `multiselect`    multi-select from options (checkbox-style)
-  - `radio`          single-select radio buttons (mutually exclusive)
-  - `file`           file upload
-  - `table`          tabular data with named columns (REQUIRES `columns` list)
+SUPPORTED `field_type` ENUM (one of these exactly):
+  - `text` single-line text input
+  - `textarea` multi-line text input (free-form notes)
+  - `date` date picker (yyyy-mm-dd)
+  - `dropdown` single-select from a list of options
+  - `multiselect` multi-select from options (checkbox-style)
+  - `radio` single-select radio buttons (mutually exclusive)
+  - `file` file upload
+  - `table` tabular data with named columns (REQUIRES `columns` list)
   - `assignees_form` member/assignee picker (the "person" field type)
 
-CONVENIENCE ALIASES (auto-resolved): `assignee`, `assignee_picker`, `member`, `member_picker` -> `assignees_form`.
+CONVENIENCE ALIASES: `assignee`, `assignee_picker`, `member`, `member_picker` -> `assignees_form`.
 
 CONDITIONAL REQUIRED `field_data` KEYS (per field_type):
   - `dropdown` / `multiselect`: REQUIRE `options`: list of {text, optional int id}. `label` aliases `text`.
@@ -473,9 +501,9 @@ CORRECT usage:
                 "options":[{"id":1,"text":"High"},{"id":2,"text":"Medium"},{"id":3,"text":"Low"}]})
 
   add_form_field_to_step(template_id="abc...", step_id="def...",
-    field_data={"field_type":"text","label":"Customer Name","required":True})
+    field_data={"field_type":"phone","label":"Mobile","required":True})
 
-""",
+""" + PHONE_FIELD_NOTE,  # nosec B608 - not SQL; a tool description whose text says "select" and "update".
         tags=["forms", "fields", "ui", "write", "management", "configuration"],
         annotations=ToolAnnotations(
             title="Add form field to step",
@@ -517,6 +545,7 @@ CORRECT usage:
         _reject_unknown_field_data_keys(field_data, "add_form_field_to_step")
 
         # Resolve convenience aliases to canonical API field_type names
+        _apply_field_kind(field_data)
         ft = field_data.get("field_type", "")
         if ft and ft in _FIELD_TYPE_ALIASES:
             field_data["field_type"] = _FIELD_TYPE_ALIASES[ft]
@@ -585,19 +614,19 @@ REQUIRED: 'template_id', 'step_id', 'field_id', and 'field_data' (dict).
 UPDATABLE vs IMMUTABLE PROPERTIES:
 
   UPDATABLE:
-    - `label`            human-readable name
-    - `field_type`       the field's type. api-v2 changes it in place and reconciles existing rules; do NOT delete then recreate (that hard-deletes every collected value). Changing TO dropdown/radio/multiselect also needs `options`; changing TO table also needs `columns`.
-    - `guidance`         help/instruction text shown under the field
-    - `required`         mandatory flag (bool)
+    - `label` human-readable name
+    - `field_type` the field's type. api-v2 changes it in place and reconciles existing rules; do NOT delete then recreate (that hard-deletes every collected value). Changing TO dropdown/radio/multiselect also needs `options`; changing TO table also needs `columns`.
+    - `guidance` help/instruction text shown under the field
+    - `required` mandatory flag (bool)
     - `field_validation` validation rules array (e.g. ["email"] or ["numeric"])
-    - `position`         ordering within the step
-    - `options`          (dropdown/radio/multiselect ONLY) list of {id:int, text:str}; prefer `update_dropdown_options` for cleaner semantics
-    - `columns`          (table fields ONLY)
-    - `collect_time`     (date fields ONLY) True asks for a time as well as the date, False for the date only
+    - `position` ordering within the step
+    - `options` (dropdown/radio/multiselect ONLY) list of {id:int, text:str}; prefer `update_dropdown_options`
+    - `columns` (table fields ONLY)
+    - `collect_time` (date fields ONLY) True asks for a time as well as the date, False for the date only
 
   IMMUTABLE (CANNOT be changed):
-    - `id`               Permanent.
-    - `alias`            Server-generated on creation; changing it breaks automation rules and references.
+    - `id` Permanent.
+    - `alias` Server-generated on creation; changing it breaks automation rules and references.
 
   AUTO-FILLED: The API requires `label`, `field_type`, `required` on every update. If you
   omit any, this tool fetches the current field and fills them in. To update only the
@@ -613,7 +642,7 @@ CORRECT usage:
   update_form_field(template_id="abc...", step_id="def...", field_id="ghi...",
     field_data={"guidance":"Use the legal entity name from the contract"})
 
-""",
+""" + PHONE_FIELD_NOTE,  # nosec B608 - not SQL; a tool description whose text says "select" and "update".
         tags=["forms", "fields", "ui", "write", "management", "configuration"],
         annotations=ToolAnnotations(
             title="Update form field",
@@ -677,6 +706,7 @@ CORRECT usage:
         _caller_set_options = "options" in field_data
         _caller_set_columns = "columns" in field_data
         if _caller_set_field_type:
+            _apply_field_kind(field_data)
             ft_raw = field_data["field_type"]
             if ft_raw in _FIELD_TYPE_ALIASES:
                 field_data["field_type"] = _FIELD_TYPE_ALIASES[ft_raw]
@@ -730,7 +760,9 @@ CORRECT usage:
                 # Fallback: kickoff/prerun fields live on the template, not on a step
                 if current is None:
                     try:
-                        template = sdk.templates.get_template(org_id, template_id=template_id)
+                        template = sdk.templates.get_template(
+                            org_id, template_id=template_id, with_="prerun"
+                        )
                     except TallyfyError as exc:
                         if not _is_not_there(exc):
                             raise
@@ -1107,7 +1139,9 @@ RECOMMENDATION OUTPUT: After analyzing the returned data, produce a list of reco
 
 To add suggested fields, use add_form_field_to_step with the recommended field_data.
 
-REQUIRED: 'template_id' and 'step_id'.""",
+REQUIRED: 'template_id' and 'step_id'.
+
+""" + PHONE_FIELD_NOTE,
         tags=["forms", "fields", "ui", "read-only", "suggestions", "analysis"],
         annotations=ToolAnnotations(
             title="Suggest form fields",
@@ -1222,7 +1256,7 @@ REQUIRED: 'template_id' and 'step_id'.""",
     # Kickoff / prerun field helpers
     # ------------------------------------------------------------------
 
-    def _get_template_and_prerun(sdk, org_id, template_id):
+    def _get_template_and_prerun(sdk, org_id, template_id, with_="prerun"):
         """Read the template for a kick-off form write.
 
         Returns ``(title, prerun, template)``: the template's title, its kick-off
@@ -1241,10 +1275,12 @@ REQUIRED: 'template_id' and 'step_id'.""",
         field, which deletes the rest on a server without #12159 and puts the new
         field first on one with it, and ``update_kickoff_field`` and
         ``reorder_kickoff_fields`` would report an existing field as not found.
-        ChecklistTransformer always sends ``prerun`` and ``title``
-        (ChecklistTransformer.php:44, 51).
+        api-v2's ChecklistTransformer always sends ``prerun`` and ``title``.
+
+        The read leaves the steps out. A caller that hands the whole template
+        back passes ``with_=None``, the SDK's full read.
         """
-        template = sdk.templates.get_template(org_id, template_id=template_id)
+        template = sdk.templates.get_template(org_id, template_id=template_id, with_=with_)
         fields = required_list(
             template.prerun, f"the kick-off fields of template {template_id}"
         )
@@ -1295,15 +1331,14 @@ process.
 
 WHAT BELONGS HERE: only what is ALWAYS needed to start and is known at submission, plus
 whatever names or routes the process. Everything else belongs on the step where that work
-happens (add_form_field_to_step). Porting a long paper or Google form wholesale into kickoff
-recreates the problem the customer came with; split it by section instead.
+happens (add_form_field_to_step). Never port a long form wholesale; split it by section.
 
 REQUIRED: 'template_id' and 'field_data' (dict).
 
 SUPPORTED `field_type` ENUM (same as step fields):
   text, textarea, date, dropdown, multiselect, radio, file, table, assignees_form
 
-CONVENIENCE ALIASES: assignee, assignee_picker, member, member_picker → assignees_form
+CONVENIENCE ALIASES: assignee, assignee_picker, member, member_picker -> assignees_form
 
 CONDITIONAL REQUIRED `field_data` KEYS:
   - dropdown / multiselect: REQUIRE `options`, a list of {text, optional integer id}. `label` is accepted as an alias for `text`.
@@ -1312,20 +1347,20 @@ CONDITIONAL REQUIRED `field_data` KEYS:
 
 ALWAYS-REQUIRED `field_data` KEYS: `field_type`, `label`, `required` (bool). Pass `required=False` for an optional field; there is NO default.
 Optional: guidance, position, collect_time, use_wysiwyg_editor, field_validation,
-          default_value, default_value_enabled, prefix, suffix, settings.
+  default_value, default_value_enabled, prefix, suffix, settings.
 date: collect_time=False for no time; left out, Tallyfy stores True.
 `position` is 1-based, as in reorder_kickoff_fields; later fields move down one.
 Below 1 goes first; past the end or absent adds it last.
 
 CORRECT usage:
   add_kickoff_field(template_id="abc...",
-    field_data={"field_type":"text","label":"Customer Name","required":true})
+    field_data={"field_type":"phone","label":"Mobile","required":true})
 
   add_kickoff_field(template_id="abc...",
     field_data={"field_type":"dropdown","label":"Priority","required":true,
                 "options":[{"text":"High"},{"text":"Low"}]})
 
-""",
+""" + PHONE_FIELD_NOTE,
         tags=["forms", "fields", "kickoff", "prerun", "write", "configuration"],
         annotations=ToolAnnotations(
             title="Add kickoff field",
@@ -1375,6 +1410,7 @@ CORRECT usage:
         # and the field is added as asked.
         sent_id = field_data.pop("id", None)
 
+        _apply_field_kind(field_data)
         ft = field_data.get("field_type", "")
         if ft in _FIELD_TYPE_ALIASES:
             field_data["field_type"] = _FIELD_TYPE_ALIASES[ft]
@@ -1467,7 +1503,7 @@ CORRECT usage:
   update_kickoff_field(template_id="abc...", field_id="def...",
     field_data={"label": "Updated Name", "guidance": "Enter the legal entity name"})
 
-""",
+""" + PHONE_FIELD_NOTE,
         tags=["forms", "fields", "kickoff", "prerun", "write", "configuration"],
         annotations=ToolAnnotations(
             title="Update kickoff field",
@@ -1513,6 +1549,7 @@ CORRECT usage:
         _caller_set_options = "options" in field_data
         _caller_set_columns = "columns" in field_data
         if _caller_set_field_type:
+            _apply_field_kind(field_data)
             ft_raw = field_data["field_type"]
             if ft_raw in _FIELD_TYPE_ALIASES:
                 field_data["field_type"] = _FIELD_TYPE_ALIASES[ft_raw]
@@ -1525,7 +1562,11 @@ CORRECT usage:
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            title, existing, template = _get_template_and_prerun(sdk, org_id, template_id)
+            # With only a position left to act on, the answer may be the template as
+            # read (below), and that answer carries the steps.
+            title, existing, template = _get_template_and_prerun(
+                sdk, org_id, template_id, with_="prerun" if field_data else None
+            )
 
             target = None
             for f in existing:

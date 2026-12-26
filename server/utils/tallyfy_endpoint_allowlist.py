@@ -152,9 +152,10 @@ _WRITE_SCOPE_RULES: Tuple[Tuple[re.Pattern, str], ...] = (
 
 _WRITE_METHODS: FrozenSet[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-# POST routes that only read (#1660): api-v2's table query engine,
-# ``POST organizations/{org}/{checklists|runs|tasks}/query`` and its distinct
-# values route ``.../query/values``. api-v2's ``EnforceMcpTokenScopes`` treats
+# POST routes that only read (#1660, #1929): api-v2's table query engine,
+# ``POST organizations/{org}/<dataset>/query`` for the datasets named below, a
+# guest's tasks at ``.../guests/{guest}/tasks/query``, and the distinct values
+# route ``.../query/values``. api-v2's ``EnforceMcpTokenScopes`` treats
 # any POST route with a ``query`` segment as a read (``READ_ONLY_POST_SEGMENTS``,
 # api-v2 #10589), so a token holding only ``mcp.tasks.read`` may call
 # ``tasks/query`` there, and this gate must not demand ``mcp.tasks.write`` for
@@ -163,7 +164,10 @@ _WRITE_METHODS: FrozenSet[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 # dataset until a tool needs it. Anchored at both ends, so a POST to a resource
 # that merely has ``query`` somewhere in its path is still a write.
 _READ_ONLY_POST_RULES: Tuple[re.Pattern, ...] = (
-    re.compile(r"^/organizations/[^/]+/(checklists|runs|tasks)/query(/values)?$"),
+    re.compile(
+        r"^/organizations/[^/]+/(checklists|runs|tasks|users|guests|groups|tags|guests/[^/]+/tasks)"
+        r"/query(/values)?$"
+    ),
 )
 
 
