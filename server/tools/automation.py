@@ -5,7 +5,8 @@ Tools for managing template automation rules and analysis
 
 import json
 import logging
-from typing import Annotated
+import time
+from typing import Annotated, Callable
 
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -64,6 +65,20 @@ logger = logging.getLogger(__name__)
 # organization (tallyfy/mcp#1700). No description here, because one would replace
 # the docstring's `Args:` entry.
 MaxAssignments = Annotated[int, Field(ge=1, le=DEFAULT_MAX_ASSIGNMENTS)]
+
+# How many seconds after a call began the walk of its template winds down and reports what
+# it has. The chat waits 30 seconds for a tool, and on 2026-12-26 the production server took
+# about that long for all the work one call may do (tallyfy/mcp#1982). Nothing here cuts
+# the read short, so after a slow one the walk still gets a little time: most templates need
+# far less, and a report that tried one path only looks like a list of faults.
+MOST_SECONDS = 20.0
+LEAST_SECONDS_TO_WALK = 2.0
+
+
+def _time_to_walk(began: float) -> Callable[[], bool]:
+    """Says when a walk that starts now is out of time, in a call that ``began`` then."""
+    end = max(began + MOST_SECONDS, time.monotonic() + LEAST_SECONDS_TO_WALK)
+    return lambda: time.monotonic() >= end
 
 
 def _bounded_automation_read(
@@ -1819,6 +1834,7 @@ REQUIRED: 'template_id'. Never call without it.""",
         Returns:
             Dictionary with summary, coverage, findings and counts
         """
+        began = time.monotonic()
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             document, plan_state = read_together(
@@ -1831,6 +1847,7 @@ REQUIRED: 'template_id'. Never call without it.""",
                     max_assignments=max_assignments,
                     min_severity=min_severity,
                     plan_state=plan_state,
+                    is_out_of_time=_time_to_walk(began),
                 )
             except NotATemplateDocument as exc:
                 raise ToolError(str(exc))
@@ -1898,11 +1915,17 @@ REQUIRED: 'template_id'. Never call without it.""",
             Dictionary with the steps, their certainty, the automations that fire in
             the order listed (the rules_that_fire key) and findings
         """
+        began = time.monotonic()
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             document = _fetch_template_document(sdk, org_id, template_id)
             try:
-                report = run_scenario(document, answers or {}, max_assignments=max_assignments)
+                report = run_scenario(
+                    document,
+                    answers or {},
+                    max_assignments=max_assignments,
+                    is_out_of_time=_time_to_walk(began),
+                )
             except UnknownAnswerLabel as exc:
                 # Fail with the available labels rather than guessing. A silently
                 # ignored answer produces a confident report about a scenario the

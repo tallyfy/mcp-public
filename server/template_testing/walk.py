@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -296,18 +297,20 @@ class Budget:
     step, condition or action that is gone through once. What goes through them pays for
     them itself, in ``simulate``, ``order._Spread`` and ``domains.fold``, so that no caller
     has to work out what a walk cost. Nothing here reads a clock, so the same template
-    always gives the same report.
+    always gives the same report. A caller that somebody waits for brings its own clock,
+    and the budget then counts as spent as soon as ``is_out_of_time`` says so.
     """
 
     def __init__(self, looks: int = MOST_LOOKS) -> None:
         self._left = looks
+        self.is_out_of_time: Callable[[], bool] = lambda: False
 
     def spend(self, looks: int) -> None:
         self._left -= looks
 
     @property
     def is_spent(self) -> bool:
-        return self._left <= 0
+        return self._left <= 0 or self.is_out_of_time()
 
     def paths(self, looks_per_path: int) -> int:
         """How many paths it still pays for. At least one, so that every walk says something."""
@@ -347,9 +350,10 @@ def _first_in(answers: int) -> int:
 def _sampled_rows(sizes: Sequence[int]) -> Iterator[Tuple[int, ...]]:
     """Rows in which any two answers to different questions meet, each answer by its number.
 
-    The first rows try every answer of every question once, so a walk that the budget
-    stops early has left none out. With more than ``MOST_ANSWERS_PAIRED`` answers there are
-    no other rows. The rest is greedy rather than optimal on purpose: the engine must be a
+    The first rows try every answer of every question once, so a walk that spends the last
+    looks has left none out. One that starts after that tries one row, and the clock can
+    stop a walk at any row. With more than ``MOST_ANSWERS_PAIRED`` answers there are no
+    other rows. The rest is greedy rather than optimal on purpose: the engine must be a
     pure function of its input, so nothing here may consult a clock or a random source.
     Ties break on the number of the row, which makes two runs over the same template
     byte-identical. Each row is made when it is read, so a walk that stops early never pays
@@ -424,7 +428,7 @@ class PairRows:
 class ProductRows:
     """Every row of the full product, once, and first those that ``PairRows`` would pick.
 
-    So a walk that the budget stops part way is as good a sample as any
+    So a walk that is stopped part way is as good a sample as any of that many paths
     (tallyfy/mcp#1960). Not a list: each row is made when it is read. It knows its length
     without making a row, and every read starts at the first.
     """

@@ -7,10 +7,11 @@ order the template lists them. ``order.py`` says what another order could change
 so nothing is called certain on the word of one order (tallyfy/mcp#1960).
 
 The engine is a **pure function** from one template document to a findings list.
-No SDK object, no HTTP client, no LLM, no clock, no randomness. That is what lets
-the same engine run inside an MCP tool, inside a CLI, and inside a test, and it is
-why the conformance fixtures under ``fixtures/template-tests/`` can be the shared
-reference between this Python implementation and the Go one (spec section 8).
+No SDK object, no HTTP client, no LLM, no clock of its own, no randomness. That is
+what lets the same engine run inside an MCP tool, inside a CLI, and inside a test, and
+it is why the conformance fixtures under ``fixtures/template-tests/`` can be the shared
+reference between this Python implementation and the Go one (spec section 8). The MCP
+tools bring a clock of their own, so that a large template still answers in time.
 
 Nothing in this package may import ``fastmcp``, ``tallyfy`` or anything under
 ``server/tools``. ``tests/unit/server/template_testing/test_engine.py`` fails if

@@ -1,7 +1,9 @@
 """Orchestration: walk every component, accumulate evidence, run the checks.
 
 Spec section 3 and section 6. The two entry points here are the whole public
-surface of the engine, and both are pure functions of a template document.
+surface of the engine. Both are pure functions of a template document, unless the
+caller brings a clock in ``is_out_of_time``: then a large template can give another
+report on a slower machine, and says that it is a sample.
 """
 
 from __future__ import annotations
@@ -184,7 +186,8 @@ def _accumulate(
     unknown_events = {a.id for a in automations if a.waits_for_an_unknown_event}
     # A walk that starts with something to spend tries every answer of every question, so
     # that a step which one answer shows never looks lost. That may take one walk of a call
-    # over the budget, by no more paths than its longest question has answers.
+    # over the budget, by no more paths than its longest question has answers. When the
+    # time is up it ends with the path it is on, because somebody waits.
     at_least = 1 if budget.is_spent else most_answers(component.variables)
     # A path takes two passes or more. Which rows are tried depends on this, and what they
     # cost does not.
@@ -306,7 +309,8 @@ def _accumulate(
 
         # Asked before the next row is read, because the first row after those that try every
         # answer makes the whole table of the pairs (``_sampled_rows``).
-        if budget.is_spent and evidence.assignments_walked >= at_least:
+        enough = evidence.assignments_walked >= at_least
+        if budget.is_out_of_time() or (enough and budget.is_spent):
             break
 
     # Once nothing is left, whatever was being worked out is dropped. So this walk proves
@@ -366,12 +370,17 @@ def _components_or_baseline(doc: TemplateDoc) -> List[Component]:
 
 
 def _walk(
-    doc: TemplateDoc, max_assignments: int, pinned: Optional[Dict[str, FieldOutcome]] = None
+    doc: TemplateDoc,
+    max_assignments: int,
+    pinned: Optional[Dict[str, FieldOutcome]] = None,
+    is_out_of_time: Optional[Callable[[], bool]] = None,
 ) -> List[ComponentEvidence]:
     """The evidence of each component, and of the ones that have to be walked together.
 
-    One budget pays for all of it. The smallest walks go first, so that a template too
-    large for the budget loses as few complete answers as it can.
+    One budget pays for all of it, and it is spent once ``is_out_of_time`` says so. Every
+    walk still goes through one path, so each question gets an answer from the walk
+    that can give it. The smallest walks go first, so that a template too large for the
+    budget loses as few complete answers as it can.
     """
     components = _components_or_baseline(doc)
     walks = [
@@ -379,6 +388,8 @@ def _walk(
         for component in components + _joined_components(doc, components)
     ]
     budget = Budget()
+    if is_out_of_time:
+        budget.is_out_of_time = is_out_of_time
     evidence = [
         _accumulate(doc, component, max_assignments, budget)
         for component in sorted(walks, key=lambda c: domain_product(c.variables))
@@ -549,18 +560,19 @@ def test_template_document(
     max_assignments: int = DEFAULT_MAX_ASSIGNMENTS,
     min_severity: str = "medium",
     plan_state: Optional[str] = None,
+    is_out_of_time: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Walk every path through one template document and report problems.
 
     A path is one set of answers, with the steps completed in the order listed.
 
-    Pure. Takes the payload of
+    Pure, unless the caller brings a clock in ``is_out_of_time``. Takes the payload of
     ``GET /organizations/{org}/checklists/{id}?with=steps,automated_actions,prerun``
     and returns the shape spec 6.1 defines.
     """
     max_assignments = capped(max_assignments)
     doc = parse_template(raw)
-    evidence = _walk(doc, max_assignments)
+    evidence = _walk(doc, max_assignments, is_out_of_time=is_out_of_time)
 
     findings: List[Finding] = []
     findings += check_unreachable_step(doc, evidence)
@@ -731,18 +743,20 @@ def run_scenario(
     raw: Dict[str, Any],
     answers: Dict[str, Any],
     max_assignments: int = DEFAULT_MAX_ASSIGNMENTS,
+    is_out_of_time: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """"Show me what happens if the nominee declines" (spec 6.2).
 
     ``answers`` may be PARTIAL, and the partial case is the interesting one. Free
     variables are still enumerated and every conclusion carries a certainty, which
     ``_where_it_ends_up`` explains. ``assigned`` reads the template alone, and
-    ``rules_that_fire`` covers the order that the template lists.
+    ``rules_that_fire`` covers the order that the template lists. ``is_out_of_time`` is
+    the caller's clock, as in ``test_template_document``.
     """
     max_assignments = capped(max_assignments)
     doc = parse_template(raw)
     pinned = _resolve_answers(doc, answers)
-    evidence = _walk(doc, max_assignments, pinned)
+    evidence = _walk(doc, max_assignments, pinned, is_out_of_time)
 
     conclusions: List[Dict[str, Any]] = []
     for step in doc.steps:
