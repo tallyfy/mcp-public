@@ -23,6 +23,7 @@ from constants import DEFAULT_PAGE_SIZE
 from metrics import track_tool_execution
 from utils import query_engine, scheduled_jobs as sj
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
+from utils.date_utils import organization_timezone
 from utils.fastmcp_errors import (
     UNREADABLE_ANSWER_ERROR_TYPES,
     Fault,
@@ -33,6 +34,8 @@ from utils.fastmcp_errors import (
     classify_tool_error,
     classify_upstream_status,
     handle_tallyfy_errors,
+    is_no_fault,
+    is_refused_login,
     is_unreadable_answer,
     tag_error_class,
 )
@@ -110,7 +113,8 @@ def _resolve_folder_name_to_id(sdk, org_id: str, folder_name: str) -> str:
         raise
     except Exception as e:
         # The chat host knows a refused login by this whole text (host/client/login_refusal.py).
-        raise Fault(
+        kind = Refusal if is_no_fault(e) and not is_refused_login(e) else Fault
+        raise kind(
             f"Could not look up folder '{folder_name}': {_in_place_of_the_text(e) or e}. "
             f"Provide a folder ID directly, or use get_process_folders to list available folders."
         )
@@ -732,14 +736,6 @@ def _launch_type_id(types: List[RecurringJobType]) -> int:
     )
 
 
-def _org_timezone(sdk, org_id: str) -> Optional[str]:
-    """The organization's zone, or None when it has none set. An organization read
-    the SDK cannot read raises (TallyfyUnexpectedResponseError) rather than being
-    taken for one with no zone, which would show every time in UTC."""
-    zone = sdk.organizations.get_organization(org_id).timezone
-    return zone.strip() if isinstance(zone, str) and zone.strip() else None
-
-
 def _schedule_reading(sdk, org_id: str) -> str:
     """Which clock this API reads start_date and start_time on (utils/scheduled_jobs.py).
 
@@ -945,7 +941,7 @@ Give every time to schedule_process_launch in the organization's local time, the
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             types = _job_types(sdk, org_id)
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
         return ToolResult(
             content={
                 "job_types": [
@@ -960,8 +956,8 @@ Give every time to schedule_process_launch in the organization's local time, the
                 ],
                 "organization_time_zone": zone,
                 "note": (
-                    "Give schedule_process_launch the day and time in "
-                    f"{zone or 'UTC'}, without converting them."
+                    "Give schedule_process_launch the day and time that a clock in "
+                    f"{zone or 'UTC'} shows. The tool does not convert them."
                 ),
             },
             structured_content=None
@@ -1007,7 +1003,7 @@ PAGINATION: 25 jobs per page. Use page=2, page=3 and so on; meta.total_pages say
                 org_id, page=page or 1, per_page=_JOBS_PER_PAGE, created_by="me" if mine else None
             )
             keys = _job_keys_by_id(_job_types(sdk, org_id))
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
         return ToolResult(
             content={
                 "data": [sj.describe_job(job, tz_name=zone, job_keys=keys) for job in listed.data],
@@ -1055,7 +1051,7 @@ A job the caller may not see answers not found, the same as a job that does not 
             job = _read_job(sdk, org_id, job_id)
             history = sdk.recurring_jobs.get_recurring_job_history(org_id, job_id)
             keys = _job_keys_by_id(_job_types(sdk, org_id))
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
         runs = [sj.history_row(run) for run in history]
         runs.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
         described = sj.describe_job(job, tz_name=zone, job_keys=keys)
@@ -1083,7 +1079,8 @@ WHEN, in the organization's LOCAL time (get_scheduled_job_types gives the zone).
   time: HH:MM, 24 hour.
   repeat: once, hourly, daily, weekly, monthly or yearly.
     weekly runs on start_date's weekday, or on days_of_week (1 Monday to 7 Sunday).
-    monthly runs on start_date's day of the month; yearly on its month and day.
+      Every 2 or more weeks counts whole weeks from Monday. When the days fall in two such weeks, schedule one job for each week, each with its own start_date. Copy any end_date, and split any max_occurrences: 6 runs over Sunday, Tuesday and Wednesday are 2 for the Sunday job and 4 for the other.
+    monthly runs on start_date's day of the month, or the last day of a shorter month; yearly on its month and day.
   interval: every N hours, days, weeks, months or years (default 1).
   end_date or max_occurrences: when a repeat stops. Not for once.
 
@@ -1193,7 +1190,7 @@ WRONG:
             # staging and production both have the organization reading (api-v2#8974).
             if _schedule_reading(sdk, org_id) != sj.READING_ORGANIZATION:
                 raise Fault(sj.ZONE_NOT_CONFIRMED)
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
             try:
                 plan = sj.plan_schedule(**planning, tz_name=zone, now=_utc_now())
             except sj.ScheduleInputError as exc:
@@ -1306,7 +1303,7 @@ Returns the job as Tallyfy stored it, with status paused and no next run.""",
             if changed:
                 job = _put_status(sdk, org_id, job, "paused")
             keys = _job_keys_by_id(_job_types(sdk, org_id))
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
         described = sj.describe_job(job, tz_name=zone, job_keys=keys)
         if not changed:
             described["notes"] = ["The job was already paused, so nothing was changed."]
@@ -1358,7 +1355,7 @@ Returns the job as Tallyfy stored it, with its next run where Tallyfy reports it
                         raise
                     raise refusal from exc
             keys = _job_keys_by_id(_job_types(sdk, org_id))
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
         described = sj.describe_job(job, tz_name=zone, job_keys=keys)
         if not changed:
             described["notes"] = ["The job was already active, so nothing was changed."]
@@ -1417,7 +1414,7 @@ When Tallyfy refuses, the reply says why and nothing changes: only admins may do
             # Every read the reply needs is made before the write, so a failure
             # in one of them can still truthfully say nothing was changed.
             keys = _job_keys_by_id(_job_types(sdk, org_id))
-            zone = _org_timezone(sdk, org_id)
+            zone = organization_timezone(sdk, org_id)
             member: Optional[Dict[str, Any]] = None
             if email is not None:
                 member = _member_by_email(sdk, org_id, email)

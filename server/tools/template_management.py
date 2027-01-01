@@ -14,8 +14,9 @@ from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from tallyfy import TallyfyError, TallyfyUnexpectedResponseError
+from tallyfy.models import Template
 
-from constants import DEFAULT_PAGE_SIZE
+from constants import DEFAULT_PAGE_SIZE, TALLYFY_WEB_APP_URL
 from metrics import track_tool_execution
 from tools.form_fields import PHONE_FIELD_NOTE
 from utils import query_engine
@@ -33,6 +34,7 @@ from utils.fastmcp_errors import (
     handle_tallyfy_errors,
     is_unreadable_answer,
     name_lookup_miss_class,
+    report_failed_part,
     step_not_in_template,
     tag_error_class,
 )
@@ -100,6 +102,59 @@ from utils.template_permissions import (
     view,
 )
 
+COPY_NOTE = (
+    "The copy has its own step, field and rule ids. "
+    "Read them with get_template or get_template_steps and this id."
+)
+
+
+def _which_template(org_id: str, template: Template) -> Dict[str, Any]:
+    """The template a write acted on, by id, title and type, and where a person opens it."""
+    return {
+        "id": template.id,
+        "title": template.title,
+        "type": template.type,
+        "link": f"{TALLYFY_WEB_APP_URL}/{org_id}/blueprints/{template.id}/edit",
+    }
+
+
+def _copy_answer(org_id: str, copy: Template) -> Dict[str, Any]:
+    """What a caller needs to go on with a copy it just made.
+
+    api-v2 answers a copy with every step, field and rule. For a very large
+    template that was about 960,000 tokens (tallyfy/mcp#2012), so the answer
+    counts them and names the tools that read them. A part api-v2 did not send
+    has no count, because a zero would say that the copy lost it.
+    """
+    def count(part):
+        return None if part is None else len(part)
+
+    fields = None if copy.steps is None else [step.captures for step in copy.steps]
+    return serialize_dataclass({
+        **_which_template(org_id, copy),
+        "steps_count": count(copy.steps),
+        "kickoff_fields_count": count(copy.prerun),
+        "form_fields_count": None if fields is None or None in fields else sum(map(len, fields)),
+        "automations_count": count(copy.automated_actions),
+        "note": COPY_NOTE,
+    })
+
+
+def _update_answer(org_id: str, sent: Iterable[str], template: Template) -> Dict[str, Any]:
+    """The value that each field a caller sent has now, as api-v2 answered it.
+
+    api-v2 answers an update with every kickoff field and rule of the template
+    (tallyfy/mcp#2017). An empty value stays, because it says that the field is empty now.
+    The kickoff title goes with a title, because api-v2 writes a new title over it.
+    """
+    fields = dict.fromkeys(sent)
+    if "title" in fields:
+        fields["kickoff_title"] = None
+    return {
+        **serialize_dataclass(_which_template(org_id, template)),
+        "updated_fields": {field: serialize_dataclass(getattr(template, field)) for field in fields},
+    }
+
 
 def _is_tallyfy_id(value: str) -> bool:
     return bool(re.fullmatch(r'[0-9a-f]{32}', value.lower()))
@@ -118,7 +173,8 @@ def _resolve_template_folder_name_to_id(sdk, org_id: str, folder_name: str) -> s
         )
     except ToolError:
         raise
-    except Exception:
+    except Exception as exc:
+        report_failed_part("look up a template folder by its name", exc)
         return folder_name
 
 
@@ -1087,6 +1143,7 @@ REQUIRED: 'template_id' AND 'step_id' (both 32-char hex). Never call without bot
                         )
                     return _deadline_anchors(steps, step_id)
                 except Exception as exc:  # noqa: BLE001 - degrade, never fail the call
+                    report_failed_part("check which deadlines hang on a step", exc)
                     # The SDK names what an unreadable answer lacked (missing_fields),
                     # so the log says it without parsing the message.
                     missing = getattr(exc, "missing_fields", None)
@@ -1582,6 +1639,7 @@ step_data keys:
                 # Deliberately not raising: the step EXISTS. Raising here reads as
                 # "the call failed" and invites a retry that creates a duplicate
                 # step. Report the partial success instead so the caller can decide.
+                report_failed_part("move a new step to its position", exc)
                 result = dict(result)
                 if is_unreadable_answer(exc):
                     # SDK 4.0: api-v2 answered 2xx and the answer was unreadable,
@@ -2015,15 +2073,14 @@ auto_naming, default_process_name_format, folderize_process, tag_process,
 allow_launcher_change_name, is_pinned, default_folder, kickoff_title, kickoff_description.
 
 LAUNCH NAMING. A template created through this connector starts with auto_naming OFF and
-default_process_name_format EMPTY, because those are the column defaults and create_template
-sends neither. So a template you BUILT here, or assembled from others, will ask the launcher
-to type a process name unless you set both. Set them together: auto_naming on its own leaves
-naming switched on with no pattern to apply. The pattern takes field ALIASES in double
-braces, e.g. {"auto_naming": true, "default_process_name_format": "Onboarding, {{nominee-8394640}}"}.
+default_process_name_format EMPTY. So a template you BUILT here, or assembled from others,
+will ask the launcher to type a process name unless you set both. Set them together:
+auto_naming on its own leaves naming switched on with no pattern to apply. The pattern takes
+field ALIASES in double braces, e.g. {"auto_naming": true, "default_process_name_format": "Onboarding, {{nominee-8394640}}"}.
 If you are copying or merging existing templates, read auto_naming, default_process_name_format
 and tag_process off the SOURCE templates and carry them across; nothing does that for you.
 
-Safe to call with only the fields you want to change: the rest stay as they are.
+Fields you leave out stay as they are, but a new title can replace kickoff_title too.
 
 'users' and 'groups' are who a new process is assigned to. To change them, pass the FULL
 replacement list, e.g. users=[20059, 20033] or groups=[]. To change who can ACCESS the
@@ -2031,6 +2088,10 @@ template, use update_template_permissions.
 
 'owner_id' goes in a call of its own. The first call returns a preview and changes nothing:
 after the person's yes to it, make the same call with its confirmation_id.
+
+Answers with the id, title, type and link, and in updated_fields the value that each
+field you sent has now. A value other than yours was not taken. get_template has the ids
+of the kickoff fields and rules.
 
 CORRECT usage:
   update_template(template_id="abc123...", template_data={"title": "New Template Name"})
@@ -2069,7 +2130,8 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             confirmation_id: With owner_id, the id the preview returned (utils/confirmations.py)
 
         Returns:
-            Updated template object. With owner_id and no confirmation_id, the preview instead.
+            The template's id, title, type and link, and the fields it was sent (see _update_answer).
+            With owner_id and no confirmation_id, the preview instead.
         """
         if not template_data:
             raise Refusal("template_data must include at least one field to update (e.g. title, summary)")
@@ -2095,6 +2157,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             #      (2026-08-29, rule 15 in tool-contract-rules.md). Re-sending the current
             #      sets is right either way: it makes the diff empty, which
             #      short-circuits before any detach.
+            sent = list(template_data)
             template_data = dict(template_data)
             needs_current = (
                 "title" not in template_data
@@ -2152,7 +2215,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                     return preview
             result = sdk.templates.update_template_metadata(org_id, template_id, **template_data)
             return ToolResult(
-                content=serialize_dataclass(result),
+                content=_update_answer(org_id, sent, result),
                 structured_content=None
             )
 
@@ -2165,6 +2228,11 @@ REQUIRED: 'template_id' and 'new_name' (string).
 The clone copies steps, form fields and automation rules. Permissions are handled
 by the API's own clone semantics and are NOT controllable from here: there is no
 parameter to opt in or out.
+
+Answers with the copy's id, title, type and link, and with how many steps,
+kickoff fields, form fields and automations it has, not the steps themselves.
+Its steps, fields and rules have their own ids: read them with get_template or
+get_template_steps and the copy's id.
 
 CORRECT usage:
   clone_template(template_id="a1b2c3d4e5f6789012345678901234ef", new_name="Employee Onboarding v2")
@@ -2194,7 +2262,7 @@ CORRECT usage:
             new_name: Name for the new template copy (REQUIRED - max 250 characters)
 
         Returns:
-            New template object (the clone)
+            The copy's id, title, type, link and counts (see _copy_answer)
         """
         if not new_name or not new_name.strip():
             raise Refusal("new_name cannot be empty")
@@ -2205,7 +2273,7 @@ CORRECT usage:
                 org_id, template_id, new_name.strip(),tenant=org_id,
             )
             return ToolResult(
-                content=serialize_dataclass(result),
+                content=_copy_answer(org_id, result),
                 structured_content=None
             )
 
@@ -2290,10 +2358,13 @@ The TEMPLATE itself is recoverable. It is archived (hidden from default template
 lists), its steps, form fields and automation rules are preserved, and Tallyfy
 exposes a restore endpoint that brings the template back.
 
-ONE PART IS NOT RECOVERABLE. Say so; do not reassure the user that this is safe.
-Archiving permanently removes this template's embedded references from the BODY
-CONTENT of every OTHER template and step in the organization. Restoring the
-template does NOT put them back, and no restore path in the product recovers them.
+OTHER TEMPLATES CHANGE TOO. Say so; do not reassure the user that this is safe.
+Archiving removes this template's embedded references from the BODY CONTENT of every
+OTHER template and step in the organization. Restoring the template puts them back,
+except in a text that was edited after the archive, that is archived or gone itself, or
+that lost the embeds of another template later. So to restore several templates, start
+with the one archived last. The embeds of a template that is permanently deleted never
+come back. The restore lists what it did not put back and why.
 Processes already running are unaffected, so work in flight keeps its content.
 
 Permanently purging a template is a separate admin-only API operation that this tool
@@ -2314,15 +2385,21 @@ does not perform, and it still requires the template to be archived first.
     @handle_tallyfy_errors("delete template")
     def delete_template(template_id: TemplateId) -> GenericDict:
         """
-        Archive a template. The template is recoverable; its embeds elsewhere are not.
+        Archive a template. A restore brings it back, and most of its embeds elsewhere.
 
         Hits DELETE /organizations/{org}/checklists/{id}, which api-v2 routes to
         ChecklistsControllerNew::destroy. That runs archiveProcess() AND
         deleteReferences(). The first is a soft delete setting deleted_at, and a
-        companion `PUT restore` endpoint undoes it. The second permanently strips
-        this template's embedded blocks out of the body content of every other
-        template and step in the organization, and restore does NOT put them back
-        (ChecklistService::restoreProcess calls activate() and nothing else).
+        companion `PUT restore` endpoint undoes it. The second removes this
+        template's embedded blocks from the body content of every other template
+        and step in the organization and records each one. The restore puts them
+        back (ChecklistsRepository::restoreReferences, api-v2#10226), except in a
+        text that was edited after the archive, that is archived or gone itself, or
+        that lost the embeds of another template later. So to restore several
+        templates, start with the one archived last. The embeds of a template that
+        is permanently deleted never come back. The answer lists what was not put
+        back, with the reason, under `meta.unrestored_references`. Each one is tried
+        once: a later restore does not try it again.
 
         See the tool description above, which is what an agent actually reads.
 

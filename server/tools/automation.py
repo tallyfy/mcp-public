@@ -42,6 +42,7 @@ from utils.fastmcp_errors import (
     Fault,
     Refusal,
     handle_tallyfy_errors,
+    report_failed_part,
     step_not_in_template,
 )
 from utils.fastmcp_types import (
@@ -71,8 +72,8 @@ logger = logging.getLogger(__name__)
 MaxAssignments = Annotated[int, Field(ge=1, le=DEFAULT_MAX_ASSIGNMENTS)]
 
 # How many seconds after a call began the walk of its template winds down and reports what
-# it has. The chat waits 30 seconds for a tool, and on 2026-12-26 the production server took
-# about that long for all the work one call may do (tallyfy/mcp#1982). Nothing here cuts
+# it has. The chat waits 45 seconds for a tool, and on 2026-12-26 the production server took
+# about 30 for all the work one call may do (tallyfy/mcp#1982). Nothing here cuts
 # the read short, so after a slow one the walk still gets a little time: most templates need
 # far less, and a report that tried one path only looks like a list of faults.
 MOST_SECONDS = 20.0
@@ -1232,6 +1233,10 @@ To keep a condition or action UNCHANGED, resend it verbatim including its `id`."
                 if _encoded_len(capped) > _WHOLE_TEXT_RULE_BYTES:
                     capped_act["comment_content"] = cut
 
+    def _named(rules):
+        """The id and name of each rule. A rule read from Tallyfy has its name in ``automated_alias``."""
+        return [{'id': r.get('id'), 'alias': r.get('automated_alias') or ''} for r in rules]
+
     def _detect_redundant_groups(automations):
         """Detect redundant automation rule groups from a list of serialized rules.
 
@@ -1266,7 +1271,7 @@ To keep a condition or action UNCHANGED, resend it verbatim including its `id`."
                         'type': 'exact_duplicate',
                         'description': f'{len(dup_rules)} rules with identical conditions and actions',
                         'rule_ids': [r.get('id') for r in dup_rules],
-                        'rules': [{'id': r.get('id'), 'alias': r.get('alias', '')} for r in dup_rules],
+                        'rules': _named(dup_rules),
                     })
 
             # Same trigger, different actions — candidate for merging
@@ -1275,7 +1280,7 @@ To keep a condition or action UNCHANGED, resend it verbatim including its `id`."
                     'type': 'same_trigger',
                     'description': f'{len(rules)} rules share the same trigger conditions - actions could be merged into one rule',
                     'rule_ids': [r.get('id') for r in rules],
-                    'rules': [{'id': r.get('id'), 'alias': r.get('alias', '')} for r in rules],
+                    'rules': _named(rules),
                 })
 
         return redundant_groups
@@ -1462,7 +1467,7 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
                     'type': 'orphaned_rule',
                     'priority': 'high',
                     'rule_ids': [rule.get('id')],
-                    'rules': [{'id': rule.get('id'), 'alias': rule.get('alias', '')}],
+                    'rules': _named([rule]),
                     'orphaned_step_ids': orphaned_ids,
                     'description': f'Rule references {len(orphaned_ids)} entity(ies) not in the template',
                     # Non-destructive: a rule can mix valid and dangling references,
@@ -1498,7 +1503,7 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
                         'type': 'exact_duplicate',
                         'priority': 'high',
                         'rule_ids': [r.get('id') for r in dup_rules],
-                        'rules': [{'id': r.get('id'), 'alias': r.get('alias', '')} for r in dup_rules],
+                        'rules': _named(dup_rules),
                         'description': f'{len(dup_rules)} rules with identical conditions and actions - keep one, delete the rest',
                         'recommended_action': 'delete_duplicates',
                     })
@@ -1509,11 +1514,11 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
                 for rule in rules:
                     actions = rule.get("then_actions") or rule.get("actions") or rule.get("automated_action_actions") or []
                     for a in actions:
-                        all_actions.append((rule.get('id'), a))
+                        all_actions.append((rule, a))
 
-                for i, (rid1, a1) in enumerate(all_actions):
-                    for rid2, a2 in all_actions[i + 1:]:
-                        if rid1 == rid2:
+                for i, (rule1, a1) in enumerate(all_actions):
+                    for rule2, a2 in all_actions[i + 1:]:
+                        if rule1.get('id') == rule2.get('id'):
                             continue
                         same_target = (
                             a1.get("target_step_id") and
@@ -1525,11 +1530,8 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
                             suggestions.append({
                                 'type': 'conflict',
                                 'priority': 'high',
-                                'rule_ids': [rid1, rid2],
-                                'rules': [
-                                    {'id': rid1, 'alias': next((r.get('alias', '') for r in rules if r.get('id') == rid1), '')},
-                                    {'id': rid2, 'alias': next((r.get('alias', '') for r in rules if r.get('id') == rid2), '')},
-                                ],
+                                'rule_ids': [rule1.get('id'), rule2.get('id')],
+                                'rules': _named([rule1, rule2]),
                                 'description': f'Contradictory actions ({a1.get("action_verb")} vs {a2.get("action_verb")}) on step "{target_name}" with the same trigger',
                                 'recommended_action': 'review_and_resolve',
                             })
@@ -1539,7 +1541,7 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
                     'type': 'same_trigger_merge',
                     'priority': 'medium',
                     'rule_ids': [r.get('id') for r in rules],
-                    'rules': [{'id': r.get('id'), 'alias': r.get('alias', '')} for r in rules],
+                    'rules': _named(rules),
                     'description': f'{len(rules)} rules share the same trigger - actions can be merged into one rule',
                     'recommended_action': 'merge_actions',
                 })
@@ -1760,7 +1762,8 @@ REQUIRED: 'template_id'. Never call without it.""",
         """
         try:
             organization = sdk.organizations.get_organization(org_id)
-        except Exception:  # noqa: BLE001 - any failure means "not known"
+        except Exception as exc:  # noqa: BLE001 - any failure means "not known"
+            report_failed_part("read the plan of the organization", exc)
             return None
         plan_code = organization.plan_code
         in_trial = organization.in_trial

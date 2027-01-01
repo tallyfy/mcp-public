@@ -145,7 +145,7 @@ class ToolScopeEnforcementMiddleware(Middleware):
         if tool_name is None:
             # No name means this is not a shape we can authorise. Allowing it
             # would be a bypass, so refuse rather than guess.
-            raise Fault(
+            raise Refusal(
                 "Tool call rejected: the request carried no tool name, so its "
                 "required permissions could not be determined."
             )
@@ -160,9 +160,17 @@ class ToolScopeEnforcementMiddleware(Middleware):
             # Audit-only: observe the population before enforcing on it.
             return await call_next(context)
 
-        # A tool without a declared scope is our mistake. A scope the caller lacks is not.
-        kind = Fault if decision.reason == "unmapped_tool" else Refusal
-        raise kind(denial_message(tool_name, decision))
+        text = denial_message(tool_name, decision)
+        if decision.reason != "unmapped_tool":
+            raise Refusal(text)
+        # A tool without a declared scope is our mistake. A name that no tool of ours has is the caller's.
+        raise Fault(text, callers_doing=not await _is_our_tool(context, tool_name))
+
+
+async def _is_our_tool(context, tool_name: str) -> bool:
+    """True when this server has a tool of that name, and when there is no server to ask, so a report is not lost."""
+    server = getattr(getattr(context, "fastmcp_context", None), "fastmcp", None)
+    return server is None or await server.get_tool(tool_name) is not None
 
 
 def _tool_name(context) -> Optional[str]:

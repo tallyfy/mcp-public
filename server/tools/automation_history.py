@@ -104,6 +104,7 @@ from utils.fastmcp_errors import (
     Refusal,
     _is_login_problem_403,
     handle_tallyfy_errors,
+    report_failed_part,
 )
 from utils.fastmcp_types import (
     GenericDict,
@@ -1292,7 +1293,7 @@ OPEN_TASK_STATUSES = frozenset({"not-started", "in-progress"})
 COMPLETED_STATUS = "completed"
 ASSIGNMENT_ACTION_TYPE = "assignment"
 
-#: The chat host gives a tool call 30 seconds (``DEFAULT_MCP_CLIENT_TIMEOUT``).
+#: The chat host gives a tool call 45 seconds (``DEFAULT_MCP_CLIENT_TIMEOUT``).
 #: The rule checks and the name lookups each cost a request, so they stop when
 #: this many seconds have passed since the call began; what was not checked is
 #: marked as not checked, never as safe. Measured on staging 2026-10-06: one
@@ -1401,11 +1402,13 @@ def _open_task_fields(task: TaskQueryRow) -> Dict[str, Any]:
     }
 
 
-def read_launched_version(sdk, org_id: str, process_id: str) -> Optional[Dict[str, Any]]:
-    """The template version one process launched from, or None when unreadable."""
+def read_launched_version(sdk, org_id: str, process_id: str) -> Dict[str, Any]:
+    """The template version one process launched from."""
     run = sdk.tasks.get_process(org_id, process_id, with_="checklist")
     version = model_document(run.checklist) if run.checklist is not None else None
-    return version if isinstance(version, dict) else None
+    if not isinstance(version, dict):
+        raise TallyfyUnexpectedResponseError("A process came back without the version it launched from")
+    return version
 
 
 def _executed_automation_ids(rows: List[dict], process_id: str) -> Set[str]:
@@ -1447,15 +1450,19 @@ def read_executed_automations(sdk, org_id: str, process_id: str,
     return _executed_automation_ids(rows, process_id), complete
 
 
-def _gets_every_check(sdk, org_id: str) -> bool:
+def _gets_every_check(sdk, org_id: str, failed: List[TallyfyError]) -> bool:
     """Whether the feed holds every rule check for this account, which only an administrator's does.
 
-    No when the role could not be read, because the answer then claims less.
+    No when the role could not be read, because the answer then claims less. The error goes into ``failed``.
     """
     try:
-        return getattr(sdk.users.get_current_user_info(org_id), "role", None) == "admin"
+        role = sdk.users.get_current_user_info(org_id).role
+        if not role:
+            raise TallyfyUnexpectedResponseError("The caller's own record came back without a role")
+        return role == "admin"
     except TallyfyError as exc:
         logger.info("Could not read the caller's role in %s: %s", org_id, exc)
+        failed.append(exc)
         return False
 
 
@@ -1515,6 +1522,7 @@ class _Names:
         self.users: Dict[Any, Dict[str, Any]] = {}
         self.groups: Dict[Any, Dict[str, Any]] = {}
         self.complete = True
+        self.failed: List[TallyfyError] = []
 
     def collect(self, buckets: Dict[str, list], wanted_users: Set[Any], wanted_groups: Set[Any]):
         wanted_users.update(u for u in buckets["users"] if isinstance(u, (int, str)))
@@ -1542,11 +1550,8 @@ class _Names:
                 # ValueError: the SDK refused the id before sending it
                 # (validate_id on a group id). Still only "not named".
                 logger.info("Could not read the name of %s %s: %s", kind, key, exc)
-                self.complete = False
-                continue
-            if record is None or getattr(record, "id", None) is None:
-                # get_user answers None, and get_group a Group with no id, for
-                # a body that carried no record.
+                if isinstance(exc, TallyfyError):
+                    self.failed.append(exc)
                 self.complete = False
                 continue
             if kind == "users":
@@ -1911,6 +1916,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
         process["id"]: {"not_checked": OUT_OF_TIME} for process in page_processes
     }
     state: Dict[str, Any] = {}
+    failed: List[TallyfyError] = []
     gets_every_check: Optional[bool] = None  # read once, when the first answer depends on it
     for process in page_processes:
         if time.monotonic() >= deadline:
@@ -1919,9 +1925,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
             version = read_launched_version(sdk, org_id, process["id"])
         except TallyfyError as exc:
             rule_checks[process["id"]] = {"not_checked": _why_not_read(process["id"], exc)}
-            continue
-        if version is None:
-            rule_checks[process["id"]] = {"not_checked": READ_FAILED}
+            failed.append(exc)
             continue
         rules = _assignment_rules_for_step(version, step_id)
         executed: Set[str] = set()
@@ -1938,6 +1942,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
                 break
             except TallyfyError as exc:
                 rule_checks[process["id"]] = {"not_checked": _why_not_read(process["id"], exc)}
+                failed.append(exc)
                 continue
         older = bool(version.get("archived_at")) or (
             bool(version.get("last_updated")) and bool(template.get("last_updated"))
@@ -1948,7 +1953,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
             if rule["automation"]["id"] not in executed
         ]
         if pending and gets_every_check is None:
-            gets_every_check = _gets_every_check(sdk, org_id)
+            gets_every_check = _gets_every_check(sdk, org_id, failed)
         rule_checks[process["id"]] = {
             "older_version": older,
             "pending": pending,
@@ -1969,6 +1974,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
             for action in rule["actions"]:
                 names.collect(action["assignees"], wanted_users, wanted_groups)
     names.read(sdk, org_id, wanted_users, wanted_groups, deadline)
+    report_failed_part("read every rule and name for find_open_tasks_for_step", *failed, *names.failed)
 
     return build_open_tasks_answer(
         template, step_id, processes,

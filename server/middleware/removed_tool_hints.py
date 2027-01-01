@@ -82,5 +82,5 @@ class RemovedToolHintsMiddleware(Middleware):
         message = getattr(context, "message", None)
         name = getattr(message, "name", None)
         if isinstance(name, str) and name in REMOVED_TOOL_HINTS:
-            raise Fault(REMOVED_TOOL_HINTS[name])
+            raise Fault(REMOVED_TOOL_HINTS[name], callers_doing=True)
         return await call_next(context)

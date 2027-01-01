@@ -25,6 +25,7 @@ from utils.fastmcp_errors import (
     Refusal,
     handle_tallyfy_errors,
     is_answered_not_found,
+    report_failed_part,
 )
 from utils.fastmcp_types import (
     FieldId,
@@ -262,7 +263,8 @@ def _moved_field_document(move, *args):
     """
     try:
         return model_document(move(*args))
-    except TallyfyIndeterminateError:
+    except TallyfyIndeterminateError as exc:
+        report_failed_part("read the answer to a moved form field", exc)
         return None
 
 

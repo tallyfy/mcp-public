@@ -475,12 +475,29 @@ class Fault(ToolError):
     """Something broke that a person may have to mend (#729, #2001).
 
     Tallyfy did not answer, or its answer cannot be right, or this server is not
-    set up. The chat host logs the call at ERROR, which is a Sentry event.
+    set up. This server makes the one Sentry event of it and tells the chat host so
+    (``middleware/expected_tool_errors.py``, #2052).
 
     Every error that this server raises for a tool call is a ``Refusal`` or a
     ``Fault``, never a bare ``ToolError``, so its author says which one it is
     (``tests/unit/server/test_every_tool_error_says_its_kind.py``).
+
+    ``reason`` is ``TRY_AGAIN_LATER`` or ``NOT_SET_UP`` (``constants.py``) when a
+    caller that is code needs to tell the two apart. It goes with the error (#2019).
+
+    ``reported`` is True when the line that makes the Sentry event is written already.
+    ``callers_doing`` is True for what any client outside can cause, such as an old name
+    of a tool or a search that Cloudflare blocks. This server then makes no event. The chat host still does, because there
+    it is our own mistake.
     """
+
+    def __init__(
+        self, message: str, reason: Optional[str] = None, *, reported: bool = False, callers_doing: bool = False
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.reported = reported
+        self.callers_doing = callers_doing
 
 
 def step_not_in_template(
@@ -543,19 +560,16 @@ def step_not_in_template(
 #        every trial org that reaches its cap pages us once per attempt
 #        (Sentry MCP-SERVER-5T, issue #1080).
 #
-#        Its wording is changing. api-v2 production (21864c4, read 2026-10-01)
-#        sends "Trial limit reached: 100 unique task assignments. Please
-#        upgrade to continue.", code TRIAL_LIMIT_REACHED_100_U. api-v2 master
-#        replaced it in #10487 (575fef3a0, 2026-09-17), not yet on production
-#        when read, with ActiveUsersLimitReachedException::trialAssignmentCap:
-#        "Your free trial is limited to <limit> task assignments in this
-#        account, and this would go past it. Upgrade, or email
-#        support@tallyfy.com and we can raise the limit.", the configured limit
-#        interpolated. api-v2 derives `code` from the message text
+#        Its words come from api-v2's
+#        ActiveUsersLimitReachedException::trialAssignmentCap: "Your free
+#        trial is limited to <limit> task assignments in this account, and
+#        this would go past it. Upgrade, or email support@tallyfy.com and we
+#        can raise the limit." (#10487, on production, read 2026-12-30).
+#        api-v2 derives `code` from the message text
 #        (api_error_payload_translation_code: upper-cased, punctuation removed,
-#        spaces to underscores, first 25 characters), so the code changes too:
-#        computed from that function it is YOUR_FREE_TRIAL_IS_LIMITE, not read
-#        off a live response. Nothing in this repository branches on the
+#        spaces to underscores, first 25 characters). Computed from that
+#        function it is YOUR_FREE_TRIAL_IS_LIMITE, not read off a live
+#        response. Nothing in this repository branches on the
 #        message or the code; classify_upstream_status keys on the HTTP status,
 #        and 402 is unchanged.
 #   403  insufficient scope, or a business rule refusing the call.
@@ -608,6 +622,52 @@ def is_staging_tunnel_down(status: Any) -> bool:
     everywhere, because they can mean an API that crashed or is too slow.
     """
     return SENTRY_ENVIRONMENT == "staging" and status == 530
+
+
+def is_no_fault(error: BaseException) -> bool:
+    """Whether an error is an answer that a caller can cause, or staging being away.
+
+    A failure with no status is a fault, except a call refused before it was sent (#835). So is an error that is
+    not Tallyfy's, whatever its status: a ``DownstreamTokenError`` with a 401 can mean a wrong secret of ours (#2052).
+    """
+    status = getattr(error, "status_code", None) if isinstance(error, TallyfyError) else None
+    return (
+        isinstance(error, Refusal)
+        or is_preflight_payload_error(error)
+        or is_ambiguous_match(error)
+        or is_answered_not_found(error)
+        or status in EXPECTED_UPSTREAM_STATUSES
+        or is_staging_tunnel_down(status)
+    )
+
+
+def is_refused_login(error: Optional[BaseException]) -> bool:
+    """Whether Tallyfy refused the login itself: a 401, or one of the few 403s that say so."""
+    if not isinstance(error, TallyfyError):
+        return False
+    status = getattr(error, "status_code", None)
+    return status == 401 or (status == 403 and _is_login_problem_403(error))
+
+
+def report_failed_part(part: str, *errors: BaseException) -> None:
+    """Report what failed inside a tool that answers all the same: one report, and only for a fault (#2001).
+
+    ``handle_tallyfy_errors`` reports the error that ends a tool. It never sees one that the tool caught.
+
+    Args:
+        part: What could not be done, to follow "Could not".
+        errors: Every error of this part. The first fault among them is named.
+    """
+    fault = next((error for error in errors if not is_no_fault(error)), None)
+    if fault is not None:
+        logger.error(
+            f"Could not {part}, and the tool answered all the same. {type(fault).__name__} "
+            f"with status {getattr(fault, 'status_code', None)}: {_extract_api_message(fault)}",
+            # Without the error itself where its text can hold data of a customer (TallyfyError, #1996),
+            # and where Sentry would drop the report for it (ToolError, in ignore_errors). A ValidationError
+            # is on that list too and keeps its error, by choice: its text can hold what a person typed.
+            exc_info=None if isinstance(fault, (TallyfyError, ToolError)) else fault,
+        )
 
 
 _MAX_FIELD_ERRORS = 12
@@ -988,7 +1048,7 @@ def _in_place_of_the_text(error: BaseException) -> Optional[str]:
     return None
 
 
-def _extract_api_message(error: TallyfyError) -> str:
+def _extract_api_message(error: BaseException) -> str:
     """
     Extract a clean, user-facing message from a TallyfyError.
 
@@ -1097,9 +1157,8 @@ def handle_tallyfy_errors(operation_name: str):
                 # must keep paging. See is_preflight_payload_error (#835).
                 status = getattr(e, "status_code", None)
                 preflight = is_preflight_payload_error(e)
-                expected = False  # a branch that forgets this stays an ERROR in the chat host
+                expected = is_no_fault(e)
                 if preflight:
-                    expected = True
                     logger.warning(
                         f"{operation_name} rejected before sending "
                         f"({type(e).__name__}): {e}"
@@ -1107,12 +1166,10 @@ def handle_tallyfy_errors(operation_name: str):
                 elif is_ambiguous_match(e) or is_answered_not_found(e):
                     # api-v2 answered; the caller's name matched several
                     # things, or what it named is not there. Not an outage.
-                    expected = True
                     logger.warning(
                         f"{operation_name} answered ({type(e).__name__}): {e}"
                     )
-                elif status in EXPECTED_UPSTREAM_STATUSES or is_staging_tunnel_down(status):
-                    expected = True
+                elif expected:
                     logger.warning(f"{operation_name} returned {status}: {e}")
                 else:
                     # Set Sentry tags so LoggingIntegration event has context
@@ -1154,7 +1211,7 @@ def handle_tallyfy_errors(operation_name: str):
                 # rejection they could do nothing about (#592). Trust a specific
                 # domain message; only add the hint for a message listed in
                 # _LOGIN_PROBLEM_403_MESSAGES, never for a word inside one (#1566).
-                if status == 401 or (status == 403 and _is_login_problem_403(e)):
+                if is_refused_login(e):
                     api_msg = _extract_api_message(e)
 
                     # A 401 means the credential this request carried is no
@@ -1210,12 +1267,9 @@ def handle_tallyfy_errors(operation_name: str):
                 # _build_error_message's docstring above, which is the contract.
                 # Every branch above that logged a WARNING is a Refusal, so the
                 # chat host logs one as well (#729).
-                kind = Refusal if expected else Fault
+                text = _build_error_message(operation_name, e) + _unreadable_answer_hint(e)
                 raise tag_error_class(
-                    kind(
-                        _build_error_message(operation_name, e)
-                        + _unreadable_answer_hint(e)
-                    ),
+                    Refusal(text) if expected else Fault(text, reported=True),
                     classify_tool_error(e, status),
                 )
             except ToolError as e:
@@ -1246,7 +1300,9 @@ def handle_tallyfy_errors(operation_name: str):
                 # Full context is already captured in the log/Sentry above
                 raise tag_error_class(
                     Fault(
-                        f"Could not {operation_name}: {_sanitize_api_error(str(e))}"
+                        f"Could not {operation_name}: {_sanitize_api_error(str(e))}",
+                        # Sentry drops the line above for an error of this name (ignore_errors in sentry_config.py).
+                        reported=type(e).__name__ != "ValidationError",
                     ),
                     ERROR_CLASS_INTERNAL_ERROR,
                 )

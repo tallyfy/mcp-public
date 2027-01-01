@@ -108,6 +108,12 @@ TALLYFY_AUTH_SERVER = os.getenv(
     AUTH_SERVER_BY_ENV.get(TALLYFY_ENVIRONMENT, AUTH_SERVER_BY_ENV["production"])
 )
 
+# The web app, for a link in an answer that a person opens
+TALLYFY_WEB_APP_URL = (
+    "https://staging.go.tallyfy.com" if TALLYFY_ENVIRONMENT == "staging"
+    else "https://go.tallyfy.com"
+)
+
 # MCP Resource URL (canonical identifier for this protected resource — used in
 # OAuth discovery metadata per RFC 9728, and accepted in the `mcp_resource` JWT
 # claim — see ACCEPTED_MCP_RESOURCES below).
@@ -375,6 +381,19 @@ TOOL_ERROR_CLASSES: FrozenSet[str] = frozenset({
 # event on either side. The host keeps its own copy of the key
 # (`host/client/exceptions.py`), and a regression test holds the two equal.
 EXPECTED_TOOL_ERROR_META_KEY = "com.tallyfy/expected_error"
+# Beside the text of a call that was refused for its arguments before the tool started: their names.
+# The host reports the names, because the text quotes the values (#2015).
+REFUSED_ARGUMENTS_META_KEY = "com.tallyfy/refused_arguments"
+# Beside the text of a `Fault` that says why: one of the two reasons below. It is for a caller that is
+# code and has to choose its next step, such as the account setup of the chat host (#2019).
+FAULT_REASON_META_KEY = "com.tallyfy/fault_reason"
+# Beside the text of a failure that this server has reported to Sentry. The chat host then logs the call at
+# WARNING, so one failure makes one report. Without the key the host reports it (#2052).
+REPORTED_META_KEY = "com.tallyfy/reported"
+TRY_AGAIN_LATER = "try_again_later"  # the same call may work later
+NOT_SET_UP = "not_set_up"            # the tool cannot work on this server
+# How `get_org_context` begins when nothing is saved. The chat host reads it, so it holds the same words.
+EMPTY_ORG_MEMORY_PREFIX = "No org memory exists yet"
 
 # Sensitive parameter keys (redacted from logs)
 SENSITIVE_KEYS: FrozenSet[str] = frozenset({

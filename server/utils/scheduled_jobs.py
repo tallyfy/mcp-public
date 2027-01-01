@@ -208,12 +208,12 @@ def _normalize_days(days_of_week: Optional[Iterable[Any]]) -> Optional[List[int]
     return sorted(days)
 
 
-def _first_weekly_day_on_master(start: date, days: Sequence[int], interval: int) -> date:
-    """The first run master's ``weekly()`` picks.
+def _first_weekly_days_on_master(start: date, days: Sequence[int], interval: int) -> List[date]:
+    """The first run of each of ``days``, as master's ``weekly()`` counts it, earliest first.
 
     For each day it starts from that weekday in start's week (Monday first) and
-    adds ``interval`` weeks until it is not before start, then takes the
-    earliest. So with an interval of 2, a day earlier in the week than start
+    adds ``interval`` weeks until it is not before start. The job runs first on
+    the earliest. So with an interval of 2, a day earlier in the week than start
     runs first two weeks on, not next week.
     """
     monday = start - timedelta(days=start.isoweekday() - 1)
@@ -223,7 +223,21 @@ def _first_weekly_day_on_master(start: date, days: Sequence[int], interval: int)
         while candidate < start:
             candidate += timedelta(weeks=interval)
         firsts.append(candidate)
-    return min(firsts)
+    return sorted(firsts)
+
+
+def _one_job_for_each_day(
+    first_day: date, days: Sequence[int], last_day: Optional[date], max_occurrences: Optional[int]
+) -> List[str]:
+    """The start date of a job for each of ``days``, all within seven days of ``first_day``, with its share of the runs."""
+    starts = sorted(first_day + timedelta(days=(weekday - first_day.isoweekday()) % 7) for weekday in days)
+    starts = [start for start in starts if last_day is None or start <= last_day][:max_occurrences]
+    jobs = [start.strftime("%A %Y-%m-%d") for start in starts]
+    if max_occurrences is None:
+        return jobs
+    # The runs go round the days in this order, so the earlier days get what is left over.
+    share, left_over = divmod(max_occurrences, len(jobs))
+    return [f"{job} (max_occurrences {share + (place < left_over)})" for place, job in enumerate(jobs)]
 
 
 def plan_schedule(
@@ -300,13 +314,33 @@ def plan_schedule(
         zone_name = tz_name or "UTC"
 
     week_days = days or [day.isoweekday()]
-    first_day = _first_weekly_day_on_master(day, week_days, interval) if repeat == "weekly" else day
-    first_run_local = datetime.combine(first_day, clock, tzinfo=zone)
+    first_days = _first_weekly_days_on_master(day, week_days, interval) if repeat == "weekly" else [day]
+    first_day = first_days[0]
     if last_day is not None and last_day < first_day:
         raise ScheduleInputError(
             f"end_date {last_day.isoformat()} is before the first run on {first_day.isoformat()}, "
             "so the job would never run."
         )
+    if first_days[-1] - first_day >= timedelta(weeks=1):
+        # No day runs twice before each has run once, so the job makes its first runs in this order.
+        reached = [first for first in first_days[:max_occurrences] if last_day is None or first <= last_day]
+        never = first_days[len(reached):]
+        note = (
+            f"Every {interval} weeks counts whole weeks from Monday. "
+            f"First runs: {', '.join(first.strftime('%A %Y-%m-%d') for first in reached)}."
+        )
+        if never:
+            note += f" The job ends before its first run on {', '.join(first.strftime('%A') for first in never)}."
+        jobs = _one_job_for_each_day(first_day, week_days, last_day, max_occurrences)
+        if len(jobs) > 1:
+            note += (
+                " If the user wants them within one week, schedule one job for each day, then delete this one. "
+                f"Start dates: {', '.join(jobs)}."
+            )
+            if last_day is not None:
+                note += f" Give each the same end_date, {last_day.isoformat()}."
+        notes.append(note)
+    first_run_local = datetime.combine(first_day, clock, tzinfo=zone)
     if now is not None and zone_known and first_run_local <= now:
         local_now = now.astimezone(zone)
         raise ScheduleInputError(

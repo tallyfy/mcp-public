@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
+from utils.fastmcp_errors import Refusal, handle_tallyfy_errors, report_failed_part
 from utils.fastmcp_types import (
     CommentId,
     GenericDict,
@@ -226,7 +226,8 @@ def _resolve_mentions(content: str, sdk, org_id: str) -> tuple:
 
     try:
         members = find_members(sdk, org_id, emails=emails, names=names)
-    except Exception:
+    except Exception as exc:
+        report_failed_part("look up the people a comment mentions", exc)
         logger.warning(
             "Failed to look up members for @mention resolution on org %s",
             org_id,
@@ -487,6 +488,7 @@ CORRECT usage:
             # The first problem thread gets the user's text; any additional threads
             # get the default "Resolved" text.
             resolved_count = 0
+            failed: List[Exception] = []
             if label == "resolve":
                 try:
                     # #1316: a standalone task has no run, and this used to skip the
@@ -509,7 +511,8 @@ CORRECT usage:
                                 state=state,
                             )
                             resolved_count += 1
-                        except Exception:
+                        except Exception as exc:
+                            failed.append(exc)
                             logger.warning(
                                 "Failed to auto-resolve problem thread %s on task %s",
                                 c.id,
@@ -521,12 +524,14 @@ CORRECT usage:
                             resolved_count,
                             task_id,
                         )
-                except Exception:
+                except Exception as exc:
+                    failed.append(exc)
                     logger.warning(
                         "Failed to auto-resolve problems on task %s after resolve comment",
                         task_id,
                         exc_info=True,
                     )
+            report_failed_part("resolve every problem of a task", *failed)
 
             # Fall back to add_task_comment when label != "resolve", or when no
             # problem threads were found to resolve (resolve label is then

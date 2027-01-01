@@ -13,7 +13,7 @@ from mcp.types import ToolAnnotations
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
 from utils.confirmations import FIRST_CALL, preview_first
-from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
+from utils.fastmcp_errors import Refusal, handle_tallyfy_errors, report_failed_part
 from utils.fastmcp_types import (
     ConfirmationId,
     GenericDict,
@@ -131,6 +131,7 @@ def _guest_after_write(sdk, org_id: str, email: str) -> Dict[str, Any]:
         return _get_guest(sdk, org_id, email)
     except Exception as exc:  # noqa: BLE001 - degraded read, never fatal
         logger.warning("Post-write guest read-back failed for %s: %s", email, exc)
+        report_failed_part("read a guest back after its change", exc)
         return {}
 
 

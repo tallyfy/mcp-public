@@ -15,6 +15,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from tallyfy import TaskOwners
 from tallyfy.models import Guest
+from tallyfy.validation import validate_id
 
 from metrics import track_tool_execution
 from tools.form_fields import (
@@ -28,7 +29,9 @@ from utils.date_utils import (
     API_DATETIME_FORMAT,
     DeadlineFormatError,
     local_deadline_to_utc,
+    member_timezone,
     now_local_string,
+    organization_timezone,
     parse_api_deadline,
     utc_to_local_string,
 )
@@ -38,6 +41,7 @@ from utils.fastmcp_errors import (
     Refusal,
     handle_tallyfy_errors,
     name_lookup_miss_class,
+    report_failed_part,
     tag_error_class,
 )
 from utils.fastmcp_types import (
@@ -105,7 +109,8 @@ _CHOICE_FIELD_TYPES = ("dropdown", "radio", "multiselect")
 # then driven against a live process on 2026-09-28, except `stalled` (below).
 # Deliberately absent:
 #   delayed   - scopeDelayed is an ORDER BY, not a filter.
-#   due-date-passed - same rows as `overdue` on production, different on master.
+#   due-date-passed - the rows of `overdue` and `stalled` together, which are both
+#     below. True on production too (read 2026-12-30).
 _TASK_STATUS_FILTERS = {
     "all": "every task",
     "active": "every task not completed (includes auto-skipped)",
@@ -113,12 +118,13 @@ _TASK_STATUS_FILTERS = {
     "not-started": "not started",
     "in-progress": "in progress",
     "complete": "completed",
-    "overdue": "past its deadline and not completed",
+    "overdue": "past its deadline and not completed, unless its process has gone quiet",
     # scopeStalled arrived with api-v2 dbf1e155c (#10450) and moves tasks in a
     # process that has gone quiet out of `overdue`. Accepted by owner decision
     # 2026-09-28 ahead of that commit reaching api-v2 production: staging
     # filters on it (measured: 9 tasks, exactly the 9 missing from `overdue`),
     # while production ignores it and answers every task until it promotes.
+    # Read 2026-12-30: that commit is on production now.
     "stalled": "past its deadline in a process that has gone quiet",
     "due-soon": "due within 24 hours",
     "on-time": "not completed and not yet due",
@@ -487,11 +493,16 @@ def _task_after_write(sdk, org_id: str, run_id: Optional[str],
         return _get_task_with_form_fields(sdk, org_id, run_id, task_id)
     except Exception as exc:  # noqa: BLE001 - degraded read, never fatal
         logger.warning("Post-write read-back failed for task %s: %s", task_id, exc)
+        report_failed_part("read a task back after its change", exc)
         return {}
 
 
-def _fanout_result(tasks: List[Any]) -> Dict[str, Any]:
+def _fanout_result(tasks: List[Any], parsed_deadline: str, effective_timezone: Optional[str],
+                   utc_fallback: bool) -> Dict[str, Any]:
     """The answer to a fan-out create: every task in the new process, counted.
+
+    All its tasks have one deadline, so the answer says once what was stored,
+    in the same words as for a single task.
 
     The API returns only ONE task from a `separate_task_for_each_assignee`
     create (`OneOffTasksController::create` hands a whole collection to
@@ -504,7 +515,7 @@ def _fanout_result(tasks: List[Any]) -> Dict[str, Any]:
     returns all of them, or raises `TallyfyCreatedButUnreadError` when they
     cannot be read (tallyfy/sdk#170).
 
-    `{run_id, task_count, tasks}` carries no "data" key, so `compact_result`
+    The answer carries no "data" key, so `compact_result`
     falls through to its "cannot auto-compact" arm and returns the payload
     whole. A big fan-out would then blow the 25 KB cap and the CLI would hide
     the entire result behind <persisted-output>. Trim the list instead, and
@@ -512,15 +523,14 @@ def _fanout_result(tasks: List[Any]) -> Dict[str, Any]:
     everyone get one?", so it must never shrink with the display list.
     """
     serialized_tasks = [_task_content(task) for task in tasks]
-    return compact_dict_list_field(
-        {
-            "run_id": tasks[0].run_id,
-            "task_count": len(serialized_tasks),
-            "tasks": serialized_tasks,
-        },
-        "tasks",
-        item_label="tasks",
-    )
+    result = {
+        "run_id": tasks[0].run_id,
+        "task_count": len(serialized_tasks),
+        "deadline": serialized_tasks[0].get("deadline"),
+    }
+    _format_local_deadline(result, parsed_deadline, effective_timezone, utc_fallback)
+    result["tasks"] = serialized_tasks
+    return compact_dict_list_field(result, "tasks", item_label="tasks")
 
 
 def _fanout_unread_note(run_id: Optional[str]) -> str:
@@ -972,27 +982,23 @@ def resolve_group_ids(api_key: str, org_id: str, group_names: List[str]) -> List
 
 
 def _resolve_user_timezone(api_key: str, org_id: str) -> tuple:
-    """Fetch the user's effective timezone from org/user profile.
+    """The timezone the caller's deadline is in: their own, else the organization's.
 
-    Returns (effective_timezone, utc_fallback) where utc_fallback is True
-    if no timezone could be determined.
+    The member's comes first because the app shows every deadline in it (owner
+    decision 2026-11-11, tallyfy/work-queue#1749). The chat host dates its
+    prompt the same way (``host/core/local_timezone.py``), so what the model
+    calls "tomorrow at 5pm" is what is stored.
+
+    A read that fails ends the tool, and nothing has been written yet. Until
+    tallyfy/mcp#1462 the deadline was then stored as if it were UTC.
+
+    Returns (timezone, utc_fallback) where utc_fallback is True if neither is set.
     """
-    effective_timezone = None
-    try:
-        with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            user, org = read_together(
-                lambda: sdk.users.get_current_user_info(org_id),
-                lambda: sdk.organizations.get_organization(org_id),
-            )
-        if org and getattr(org, 'timezone', None):
-            effective_timezone = org.timezone
-        elif user and getattr(user, 'timezone', None):
-            effective_timezone = user.timezone
-        elif user and getattr(user, 'UTC_offset', None):
-            effective_timezone = user.UTC_offset
-    except Exception as e:
-        logger.debug(f"Could not fetch timezone: {e}")
-    return effective_timezone, not effective_timezone
+    with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
+        zone = member_timezone(sdk.users.get_current_user_info(org_id)) or organization_timezone(
+            sdk, org_id
+        )
+    return zone, not zone
 
 
 def _deadline_for_api(deadline: str, effective_timezone: Optional[str]) -> str:
@@ -1013,7 +1019,7 @@ def _deadline_for_api(deadline: str, effective_timezone: Optional[str]) -> str:
 
 
 def _render_deadline(moment, effective_timezone: Optional[str], utc_fallback: bool) -> Optional[str]:
-    """A UTC deadline in the org's local time, or in UTC when none is configured."""
+    """A UTC deadline in the caller's local time, or in UTC when none is configured."""
     as_utc = moment.strftime(API_DATETIME_FORMAT)
     if utc_fallback:
         return f"{as_utc} (UTC)"
@@ -1097,7 +1103,9 @@ Use the returned data to answer follow-up questions about "those tasks" without 
 IMPORTANT: Tallyfy has no urgency or priority field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the problem field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue tasks pass status="overdue", and
+status="stalled" for those in a process that has gone quiet. In a list you already have, a
+task is overdue when its deadline has passed and its status is not-started or in-progress.
 
 SCOPE: defaults to ACTIVE tasks only, matching what "what are my tasks?" usually
 means. Pass status="all" for every task, or a filter such as "complete",
@@ -1187,7 +1195,9 @@ also accepts status="all"/"complete"/etc.
 IMPORTANT: Tallyfy has no "urgent" or "priority" field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the problem field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue tasks pass status="overdue", and
+status="stalled" for those in a process that has gone quiet. In a list you already have, a
+task is overdue when its deadline has passed and its status is not-started or in-progress.
 
 PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count.""",
         tags={"tasks", "workflow", "read-only", "user"},
@@ -1335,7 +1345,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
                         "increment_id": run.increment_id,
                     }
                 except Exception as e:
-                    logger.debug(f"Could not fetch process info for {resolved_process_id}: {e}")
+                    report_failed_part("read the process its tasks belong to", e)
                     return {
                         "id": resolved_process_id,
                         "name": process_name or "Unknown",
@@ -1369,14 +1379,14 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         name="create_standalone_task",
         description="""Create a standalone (one-off) task with explicit structured fields.
 
-NOTE: no process is created by default (is_oneoff_task: true), so the task will not
-appear in get_organization_runs. Only the fan-out flag below creates one.
+NOTE: no process is created by default, so the task will not appear in
+get_organization_runs. Only the fan-out flag below creates one.
 
 REQUIRED: title, deadline, at least one assignee. If deadline or assignee is
 missing, ASK the user before calling.
 
 DEADLINE: exact LOCAL time, 'YYYY-MM-DD HH:MM' (e.g. '2026-10-02 17:00'). Not
-natural language, not UTC: the server converts with the org timezone.
+natural language, not UTC: the server converts with the user's timezone.
 
 TASK TYPE: task (default) | approval | expiring (auto-completes at deadline) |
 'email' (a DRAFT: a human reviews and clicks SEND) |
@@ -1388,9 +1398,9 @@ ASSIGNEES: one or more of user_names, user_emails, guest_emails, group_names.
 FAN OUT (separate_task_for_each_assignee=True): the SAME thing from SEVERAL people,
 tracked per person - "6 people submit timesheets by Friday", a poll, an
 attestation. Creates ONE process holding one task per assignee; groups expand to
-one task per member. Returns {run_id, task_count, tasks}. task_count is the TRUE
+one task per member. Returns {run_id, task_count, deadline, tasks}. task_count is the TRUE
 total; 'tasks' may be TRIMMED, with a '_truncated' marker ("Showing N of M
-tasks") - report task_count, never len(tasks).  Without this flag you get one
+tasks") - report task_count, never len(tasks). Without this flag you get one
 SHARED task and cannot tell people apart.
 
 PROJECT CONTAINER: for one-off project work with no template, start with the
@@ -1439,7 +1449,7 @@ get_task.
 
         Args:
             title: Task name
-            deadline: Exact local deadline, 'YYYY-MM-DD HH:MM' in the org timezone
+            deadline: Exact local deadline, 'YYYY-MM-DD HH:MM' in the user's timezone
             description: Task description/summary (optional). HTML. To reference a form field write <span class="insert-variable-tag" contenteditable="false">{{alias}}</span> using the field's alias; a bare {{alias}} shows as dead text in the editor. Snippets, blueprints and mentions: read tallyfy://variable-markup
             string (task|approval|expiring|email|expiring_email)
             task_type: Task type: string (task|approval|expiring|email|expiring_email)
@@ -1461,8 +1471,9 @@ get_task.
                 for the date only. Left out, Tallyfy stores True
 
         Returns:
-            Created Task as a dictionary, or {run_id, task_count, tasks} when
-            separate_task_for_each_assignee is set
+            Created Task as a dictionary, or {run_id, task_count, deadline,
+            tasks} when separate_task_for_each_assignee is set. Both say the
+            stored deadline in deadline_local
         """
         if isinstance(user_names, str):
             user_names = [user_names]
@@ -1543,7 +1554,12 @@ get_task.
                         result, parsed_deadline, effective_timezone, utc_fallback
                     )
                     return ToolResult(content=result, structured_content=None)
-                return ToolResult(content=_fanout_result(tasks), structured_content=None)
+                return ToolResult(
+                    content=_fanout_result(
+                        tasks, parsed_deadline, effective_timezone, utc_fallback
+                    ),
+                    structured_content=None,
+                )
             else:
                 created = sdk.tasks.create_task(
                     org_id, title.strip(), parsed_deadline, **create_args
@@ -1780,7 +1796,7 @@ detached, but an empty list you DO pass means "unassign everyone here".
             title: New task title
             summary: New task description. HTML. To reference a form field write <span class="insert-variable-tag" contenteditable="false">{{alias}}</span> using the field's alias; a bare {{alias}} shows as dead text in the editor. Snippets, blueprints and mentions: read tallyfy://variable-markup
             deadline: New deadline, exact local time 'YYYY-MM-DD HH:MM' in the
-                org timezone. Converted to UTC here (#1385)
+                user's timezone. Converted to UTC here (#1385)
             owners: Assignees dict, e.g. {"users": [123, 456], "guests": ["email@x.com"], "groups": []}.
                 Replaces the assignee list rather than adding to it. Any of the three
                 buckets you omit is read back off the task and re-sent unchanged, so it
@@ -1998,7 +2014,7 @@ CORRECT usage:
             title: New task title
             summary: New task description. HTML. To reference a form field write <span class="insert-variable-tag" contenteditable="false">{{alias}}</span> using the field's alias; a bare {{alias}} shows as dead text in the editor. Snippets, blueprints and mentions: read tallyfy://variable-markup
             deadline: New deadline, exact local time 'YYYY-MM-DD HH:MM' in the
-                org timezone. Converted to UTC here (#1385)
+                user's timezone. Converted to UTC here (#1385)
             owners: Assignees dict, e.g. {"users": [123, 456], "guests": ["email@x.com"], "groups": []}.
                 Replaces the assignee list rather than adding to it. Any of the three
                 buckets you omit is read back off the task and re-sent unchanged, so it
@@ -2391,7 +2407,9 @@ For the current user's ACTIVE tasks, use get_my_tasks() (no identifier needed).
 IMPORTANT: Tallyfy has no "urgent" or "priority" field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
-For problem tasks read the problem field. For overdue, compare deadline to now.
+For problem tasks read the problem field. For overdue tasks pass status="overdue", and
+status="stalled" for those in a process that has gone quiet. In a list you already have, a
+task is overdue when its deadline has passed and its status is not-started or in-progress.
 
 Each task's 'description' is a short plain text preview.
 With status=stalled a task has the HTML 'summary' in its place.
@@ -2442,6 +2460,12 @@ PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor a
             raise Refusal(
                 "At least one of 'guest_id' or 'guest_email' must be provided."
             )
+        if guest_id is not None:
+            # The SDK makes the same check later, and its ValueError would count as a bug of ours (#2052).
+            try:
+                validate_id(guest_id, "guest_id")
+            except ValueError as error:
+                raise Refusal(f"{error} It is the guest_id that get_guest gives. For a mail address use guest_email.")
         status = _normalize_task_status_filter(status) or "all"
 
         api_key, org_id = get_authenticated_credentials()

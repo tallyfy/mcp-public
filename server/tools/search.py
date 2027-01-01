@@ -17,7 +17,12 @@ from pydantic import Field
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import Fault, Refusal, handle_tallyfy_errors
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    handle_tallyfy_errors,
+    report_failed_part,
+)
 from utils.fastmcp_types import (
     OptionalBool,
     PageNumber,
@@ -95,6 +100,7 @@ def _fill_in_run_ids(
 
     capped = len(needs_fillin) > RUN_ID_FILLIN_CAP
     targets = needs_fillin[:RUN_ID_FILLIN_CAP]
+    failed: List[Exception] = []
 
     def fill_in(item: Dict[str, Any]) -> None:
         task_id = item["id"]
@@ -105,6 +111,7 @@ def _fill_in_run_ids(
                 item["run_id"] = run_id
         except Exception as exc:
             # One bad task should not poison the whole page. Log and move on.
+            failed.append(exc)
             logger.warning(
                 "search_for_tasks: run_id fill-in failed for task %s: %s",
                 task_id,
@@ -112,6 +119,7 @@ def _fill_in_run_ids(
             )
 
     read_together(*(partial(fill_in, item) for item in targets))
+    report_failed_part("read the process of every task found", *failed)
     return capped
 
 SearchTypesList = Annotated[Optional[List[str]], Field(
@@ -534,7 +542,8 @@ WRONG usage:
         # call, no credentials, no org data -- which is also why this tool is
         # in EXEMPT_TOOLS and EXEMPT_FROM_TALLYFY_ERRORS, each with the
         # reason written beside it.
-        encoded = urllib.parse.quote(query, safe="")
+        # The API answers 404 for a slash in the query, also for an escaped one, so "SSO/SAML" goes as two words (#2052).
+        encoded = urllib.parse.quote(query.replace("/", " "), safe="")
         url = f"{ANSWERS_SEARCH_BASE}/{encoded}"
         try:
             response = httpx.get(url, timeout=5.0)
@@ -550,10 +559,15 @@ WRONG usage:
                 "Say the docs could not be checked rather than guessing."
             )
         if response.status_code != 200:
-            raise Fault(
+            text = (
                 f"Documentation search returned HTTP {response.status_code}. "
                 "Say the docs could not be checked rather than guessing."
             )
+            # A 400 or 422 is about the query, such as one with no words in it.
+            if response.status_code in (400, 422):
+                raise Refusal(text)
+            # Cloudflare answers 403 for a query such as "..", so any client can cause one.
+            raise Fault(text, callers_doing=response.status_code == 403)
         try:
             body = response.json()
         except ValueError:

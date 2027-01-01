@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
+from utils.fastmcp_errors import handle_tallyfy_errors
 from utils.fastmcp_types import (
     GenericDict,
     GenericList,
@@ -191,15 +191,13 @@ def register_group_management_tools(mcp):
         name="create_group",
         description="""Create a new group (team) in the organization.
 
-REQUIRED: 'name' (group name, max 200 chars, must be unique in the organization)
-AND 'description' (non-empty string). The API rejects a create without a
-description, so ask the user for one, or pass a short factual summary of the
-group's purpose, rather than omitting it.
+REQUIRED: 'name' (group name, max 200 chars, must be unique in the organization).
 
-Optional: 'members' (list of numeric member user IDs), 'guests' (list of guest emails).
+Optional: 'description' (when the user gave none, leave it out and do not ask for one),
+'members' (list of numeric member user IDs), 'guests' (list of guest emails).
 
 CORRECT usage:
-  create_group(name="Finance", description="Finance department approvers")
+  create_group(name="Finance")
   create_group(name="Onboarding buddies", description="Volunteers who mentor new hires",
                members=[20059, 20033])
 
@@ -218,7 +216,7 @@ CORRECT usage:
     @handle_tallyfy_errors("create group")
     def create_group(
         name: GroupName,
-        description: str,
+        description: OptionalString = None,
         members: Optional[List[int]] = None,
         guests: Optional[List[str]] = None,
     ) -> GenericDict:
@@ -227,22 +225,13 @@ CORRECT usage:
 
         Args:
             name: Group name (REQUIRED — max 200 chars, unique per organization)
-            description: Group description (REQUIRED. api-v2's CreateGroupRequest
-                declares 'description' => 'required|string', so a create without
-                one is rejected with a 422)
+            description: Group description (optional)
             members: List of numeric user IDs to add as members (optional)
             guests: List of guest emails to add as members (optional)
 
         Returns:
             Created group object
         """
-        if not description or not description.strip():
-            raise Refusal(
-                "description is required and cannot be empty. The Tallyfy API "
-                "rejects a group create without one. Provide a short description "
-                "of the group's purpose."
-            )
-
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             group = sdk.groups.create_group(
@@ -258,7 +247,7 @@ CORRECT usage:
 
     @mcp.tool(
         name="update_group",
-        description="Update a group's name, description, or members. REQUIRED: 'group_id'. Plus at least one optional field to update.",
+        description="Update a group's name, description, or members. REQUIRED: 'group_id'. Plus at least one optional field to update. An empty description clears it.",
         tags=["groups", "organization", "write"],
         annotations=ToolAnnotations(
             title="Update group",
@@ -286,7 +275,7 @@ CORRECT usage:
         Args:
             group_id: Group ID (REQUIRED)
             name: New group name (optional)
-            description: New group description (optional)
+            description: New group description (optional, an empty one clears it)
             members: Updated list of numeric user IDs (optional)
             guests: Updated list of guest emails (optional)
 

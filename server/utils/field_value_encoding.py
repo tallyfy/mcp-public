@@ -41,7 +41,7 @@ than the API's "Invalid dropdown choice selected."
 
 from typing import Any, Dict, List, Optional
 
-from utils.fastmcp_errors import Refusal
+from utils.fastmcp_errors import Refusal, report_failed_part
 
 # Types whose value shape depends on the field's declared options.
 CHOICE_FIELD_TYPES = frozenset({"dropdown", "radio", "multiselect"})
@@ -419,7 +419,8 @@ def coerce_field_values_safely(
         return payload
     try:
         fields = load_fields()
-    except Exception:
+    except Exception as exc:
+        report_failed_part("read the form fields that the values are for", exc)
         return payload
     return coerce_field_values(payload, fields)
 

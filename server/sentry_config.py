@@ -136,6 +136,34 @@ def keep_named_request_parts(event):
             }
 
 
+# A mail address in any alphabet, as a person types it or as a web address holds it, encoded once or more.
+# It ends at the signs that end a word in a sentence, in a JSON text or in a web address, and at a quotation
+# mark around it. It starts where its word starts, so that a very long word is read once and not once for
+# each letter. One that hangs on another, by an encoded comma or space in a web address, goes with it.
+ENDS_A_WORD = r"\s@<>()\[\]{},;:\"\\/=&?|`"
+ONE_ADDRESS = (
+    rf"[^{ENDS_A_WORD}]+(?:@|%(?:25)*40)"
+    rf"(?:[^{ENDS_A_WORD}.%]+\.)+[^\W\d_][^{ENDS_A_WORD}.%\d'!]+"
+)
+MAIL_ADDRESS = re.compile(rf"((?<![^{ENDS_A_WORD}])'?)(?:{ONE_ADDRESS})+")
+
+
+def without_mail_addresses(part):
+    """The same event, or part of one, with the mail addresses taken out of all its texts (#1577).
+
+    The message of an error goes along, because it says what went wrong. It can name a person: Tallyfy's
+    answer to a failed call does. Rare forms stay: an at sign written as ``&#64;`` or ``\\u0040``, a name in
+    quotation marks, a number or an encoded dot after the at sign, and an address that was cut off.
+    """
+    if isinstance(part, str):
+        return MAIL_ADDRESS.sub(r"\1(mail address left out)", part)
+    if isinstance(part, dict):
+        return {name: without_mail_addresses(value) for name, value in part.items()}
+    if isinstance(part, (list, tuple)):
+        return [without_mail_addresses(value) for value in part]
+    return part
+
+
 # What the Sentry library itself writes about a web call, a Redis command and a program we start. Each holds
 # a whole address, key or command line, and the path of a call to Tallyfy can hold a mail address (#1996).
 CALLS_IT_WRITES = frozenset({"httplib", "redis", "subprocess", "http.client", "db.redis"})
@@ -209,6 +237,8 @@ def filter_metrics_transactions(event, hint):
 
         keep_named_request_parts(event)
         drop_arguments_from_spans(event)
+        # The details of a failed call stay with the request, so its trace carries them too.
+        event = without_mail_addresses(event)
 
     return event
 
@@ -256,7 +286,7 @@ def init_sentry_server():
         before_breadcrumb=keep_no_words,
         # Ignore FastMCP-specific errors
         ignore_errors=[
-            ToolError,  # The chat host reports it. The class, not its name, so that a Refusal and a Fault count
+            ToolError,  # middleware/expected_tool_errors.py reports it. The class, not its name, so that a Refusal and a Fault count
             "ValidationError",  # Validation errors are expected
         ],
     )
@@ -384,6 +414,8 @@ def scrub_tool_arguments(event, hint):
 
     keep_named_request_parts(event)
     drop_arguments_from_spans(event)
+    # After the line above, because an address of a call can look like a mail address, and its host is kept.
+    event = without_mail_addresses(event)
 
     # Scrub contexts
     if "contexts" in event:

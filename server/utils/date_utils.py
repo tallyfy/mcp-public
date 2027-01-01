@@ -11,7 +11,7 @@ from datetime import (
     timezone as _dt_timezone,
     tzinfo as _tzinfo,
 )
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dateparser
@@ -377,8 +377,7 @@ _LOCAL_DEADLINE_RE = re.compile(
     r"(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$"
 )
 
-# Profile timezones are usually IANA names, but `_resolve_user_timezone` can
-# fall back to a user's UTC_offset, which is a bare offset.
+# A timezone is normally an IANA name. A bare offset is read too.
 _OFFSET_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
 
 
@@ -406,18 +405,46 @@ def resolve_zone(tz_name: Optional[str]) -> Optional[_tzinfo]:
     return None
 
 
+def _set_name(value: Any) -> Optional[str]:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def member_timezone(member: Any) -> Optional[str]:
+    """The timezone in the profile of the SDK's ``User``, or None.
+
+    api-v2 answers "UTC" for a person who is no member of the organization, our
+    support staff for one, and sends no role with it. That is not a profile. A
+    name that nothing can be converted with, such as "CST", counts as none, as
+    it does in the chat host. A bare offset such as "+08:00" is used here and
+    not there; no member on production has one (read 2026-12-30).
+    """
+    zone = _set_name(member.timezone) if member.role else None
+    return zone if resolve_zone(zone) is not None else None
+
+
+def organization_timezone(sdk: Any, org_id: str) -> Optional[str]:
+    """The organization's timezone, or None when it has none set.
+
+    An organization the SDK cannot read raises (TallyfyUnexpectedResponseError)
+    rather than being taken for one with no timezone, which would show every
+    time in UTC.
+    """
+    return _set_name(sdk.organizations.get_organization(org_id).timezone)
+
+
 def local_deadline_to_utc(value: str, tz_name: Optional[str]) -> str:
     """Convert an exact local deadline to the bare UTC string api-v2 stores.
 
-    ``value`` is ``YYYY-MM-DD HH:MM[:SS]`` in the org's local time, or a date
-    alone, which means DEFAULT_DEADLINE_TIME local. An explicit offset or ``Z``
-    is honoured instead of the org timezone. ``tz_name`` None means no
+    ``value`` is ``YYYY-MM-DD HH:MM[:SS]`` in the local time of ``tz_name``, or
+    a date alone, which means DEFAULT_DEADLINE_TIME local. An explicit offset or
+    ``Z`` is honoured instead of ``tz_name``. ``tz_name`` None means no
     timezone is configured, and a naive value is then taken as UTC.
 
     Raises DeadlineFormatError for anything else, including natural language,
     and for a naive value when ``tz_name`` is set but cannot be resolved:
     guessing UTC there would store the wrong deadline without a word. Also for
-    a date that leaves Python's year 1 to 9999 range on conversion to UTC.
+    a year before 1900, and for a date that leaves Python's range on conversion
+    to UTC.
     """
     text = (value or "").strip()
     if not _LOCAL_DEADLINE_RE.match(text):
@@ -436,7 +463,7 @@ def local_deadline_to_utc(value: str, tz_name: Optional[str]) -> str:
             zone = resolve_zone(tz_name)
             if zone is None:
                 raise DeadlineFormatError(
-                    f"the organization timezone {tz_name!r} is not recognised, so "
+                    f"the timezone {tz_name!r} is not recognised, so "
                     "a local time cannot be converted. Add the UTC offset, e.g. "
                     "'2026-10-02 17:00-05:00'"
                 )
@@ -447,11 +474,16 @@ def local_deadline_to_utc(value: str, tz_name: Optional[str]) -> str:
     # A well-formed date near year 1 or 9999 can leave Python's date range
     # when it is moved to UTC, and astimezone then raises OverflowError.
     try:
-        return parsed.astimezone(_dt_timezone.utc).strftime(API_DATETIME_FORMAT)
+        in_utc = parsed.astimezone(_dt_timezone.utc)
     except OverflowError as e:
         raise DeadlineFormatError(
             f"deadline {value!r} is outside the range of dates that can be stored"
         ) from e
+    # On Linux strftime writes year 1 as "1", and api-v2 reads "1-01-01" as the
+    # year 2001 (tallyfy/work-queue#3543). Nobody means a year before 1900.
+    if in_utc.year < 1900:
+        raise DeadlineFormatError(f"deadline {value!r} is before the year 1900")
+    return in_utc.strftime(API_DATETIME_FORMAT)
 
 
 def parse_api_deadline(value: Optional[str]) -> Optional[datetime]:
