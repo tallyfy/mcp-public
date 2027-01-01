@@ -82,7 +82,6 @@ import mimetypes
 import re
 from typing import Annotated, Any, Dict, Optional
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -95,7 +94,12 @@ from tallyfy import (
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import _sanitize_api_error, handle_tallyfy_errors
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    _sanitize_api_error,
+    handle_tallyfy_errors,
+)
 from utils.sdk_client import TallyfySDK
 from utils.sdk_serializer import MAX_RESULT_BYTES, model_document
 
@@ -370,8 +374,11 @@ def _reraise_upstream(error: TallyfyError, what: str) -> None:
     ) from error
 
 
-def _raise_upload_failure(error: TallyfyError, filename: str) -> None:
+def _raise_upload_failure(error: TallyfyError) -> None:
     """Turn a failed upload into an error that says what may have happened.
+
+    No text names the file, because Sentry gets these texts and a file name
+    can hold data of a customer (#1996).
 
     ``upload_file`` sends once and never retries, and its error class says
     which retry is safe:
@@ -395,33 +402,33 @@ def _raise_upload_failure(error: TallyfyError, filename: str) -> None:
     text the model sees from ``response_data["message"]`` when there is one
     and drops the rest, which is why a model saw only
     ``Undefined array key "Template"``. The upstream body is kept alongside it,
-    so the Sentry context still carries the API's own words. The status code is
+    so our own log still carries the API's own words. The status code is
     kept too, so a 5xx still logs at ERROR.
     """
     if isinstance(error, TallyfyNotDeliveredError):
-        raise ToolError(
-            f"Could not reach Tallyfy to upload {filename} "
+        raise Fault(
+            "Could not reach Tallyfy to upload the file "
             f"({_cause_name(error)}). Nothing was uploaded; try again."
         ) from error
     status = error.status_code
     if isinstance(error, TallyfyIndeterminateError) and status is None:
-        raise ToolError(
-            f"The connection to Tallyfy failed while uploading {filename} "
+        raise Fault(
+            "The connection to Tallyfy failed while uploading the file "
             f"({_cause_name(error)}), after the file may already have been "
             f"sent, so Tallyfy may have stored it. {_RETRY_WARNING}"
         ) from error
     if isinstance(error, TallyfyIndeterminateError) and 200 <= status < 300:
-        raise ToolError(
-            f"{filename} was accepted by Tallyfy but the response carried no "
+        raise Fault(
+            "The file was accepted by Tallyfy but the response carried no "
             "asset data, so the new asset's id could not be read. Check the "
             "field in Tallyfy before uploading again."
         ) from error
     if not isinstance(error, TallyfyIndeterminateError) or status is None or status < 500:
-        _reraise_upstream(error, f"{filename} could not be uploaded")
+        _reraise_upstream(error, "The file could not be uploaded")
 
     body = error.response_data
     message = (
-        f"Tallyfy reported a server error while handling {filename}. It may "
+        "Tallyfy reported a server error while handling the file. It may "
         "already have stored the file, because it saves an upload before its "
         f"last step. {_RETRY_WARNING}"
     )
@@ -430,7 +437,7 @@ def _raise_upload_failure(error: TallyfyError, filename: str) -> None:
     # from the edge. Unchanged by the sanitizer, because it cuts the WHOLE message
     # at the first leaked internal (a SQLSTATE, a PHP path), which would leave a
     # dangling "Tallyfy said" or, placed first, cut the warning itself. The full
-    # body still reaches Sentry through response_data.
+    # body still reaches our own log through response_data.
     if isinstance(body, dict) and body.get("message"):
         said = str(body["message"]).strip()
         if said and _sanitize_api_error(said) == said:
@@ -470,7 +477,7 @@ def _decode_base64(content_base64: str) -> bytes:
     """
     compact = "".join(content_base64.split())
     if not compact:
-        raise ToolError(
+        raise Refusal(
             "content_base64 is empty. Pass the file's bytes base64-encoded."
         )
     # The parameter description promises "with or without padding", so honour it.
@@ -483,7 +490,7 @@ def _decode_base64(content_base64: str) -> bytes:
     try:
         return base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ToolError(
+        raise Refusal(
             f"content_base64 is not valid base64 ({exc}). Encode the raw file "
             "bytes with standard base64; do not send a data: URL, a file path, "
             "or the file's text content."
@@ -498,7 +505,7 @@ def _subject_type_key(subject_type: str) -> str:
 def _normalize_subject_type(subject_type: str) -> str:
     key = _subject_type_key(subject_type)
     if key in _AMBIGUOUS_TASK_WORDS:
-        raise ToolError(
+        raise Refusal(
             f"subject_type {subject_type!r} could mean either kind of task. Use "
             "'StandaloneTask' for a form field on a standalone (one-off) task, "
             "with subject_id set to that task's id. Use 'Process' for a task "
@@ -507,7 +514,7 @@ def _normalize_subject_type(subject_type: str) -> str:
         )
     resolved = _SUBJECT_TYPE_ALIASES.get(key)
     if resolved is None:
-        raise ToolError(
+        raise Refusal(
             f"subject_type must be 'Template' (a kickoff form upload), "
             f"'Process' (an upload to a task in a running process) or "
             f"'StandaloneTask' (an upload to a form field on a standalone "
@@ -588,7 +595,7 @@ def register_file_management_tools(mcp):
                     # as the cause, after its own retries of this GET). An
                     # answer it could not read has no cause and goes to the
                     # decorator as upstream_error instead.
-                    raise ToolError(
+                    raise Fault(
                         f"Could not reach Tallyfy to look up asset {asset_id} "
                         f"({_cause_name(exc)}). Nothing was read; try again."
                     ) from exc
@@ -642,7 +649,7 @@ def register_file_management_tools(mcp):
                 if exc.status_code is None:
                     # The SDK raises with no status only when the connection
                     # failed or broke off mid-transfer (or never left).
-                    raise ToolError(
+                    raise Fault(
                         f"Could not download the file for asset {asset_id} "
                         f"({_cause_name(exc)}). Its metadata was read but its content "
                         "was not; try again."
@@ -771,7 +778,7 @@ def register_file_management_tools(mcp):
                 if value
             ]
             if extra:
-                raise ToolError(
+                raise Refusal(
                     f"A standalone task has no step or template, so leave "
                     f"{' and '.join(extra)} out when subject_type is "
                     "StandaloneTask. If the task is inside a running process, "
@@ -788,14 +795,14 @@ def register_file_management_tools(mcp):
                 if not value
             ]
             if missing:
-                raise ToolError(
+                raise Refusal(
                     f"Uploading to a task form field needs {' and '.join(missing)}. "
                     "step_id is the step that owns the field and checklist_id is "
                     "the template the process was launched from; get both from "
                     "get_task or get_template_steps."
                 )
             if checklist_id == subject_id:
-                raise ToolError(
+                raise Refusal(
                     "checklist_id is the TEMPLATE the process was launched from, "
                     "not the process itself, so it cannot equal subject_id. Read "
                     "the template id from get_process."
@@ -803,8 +810,8 @@ def register_file_management_tools(mcp):
 
         raw = _decode_base64(content_base64)
         if len(raw) > MAX_ASSET_BYTES:
-            raise ToolError(
-                f"{filename} is {len(raw)} bytes once decoded, over the "
+            raise Refusal(
+                f"The file is {len(raw)} bytes once decoded, over the "
                 f"{MAX_ASSET_BYTES}-byte limit this tool uploads. Nothing was "
                 "sent. Upload a file this size through Tallyfy in the browser."
             )
@@ -828,9 +835,9 @@ def register_file_management_tools(mcp):
             except ValueError as exc:
                 # The SDK checks every id before sending, as this tool's own
                 # checks above do; one it refuses never left this process.
-                raise ToolError(f"{exc}. Nothing was uploaded.") from exc
+                raise Refusal(f"{exc}. Nothing was uploaded.") from exc
             except TallyfyError as exc:
-                _raise_upload_failure(exc, filename)
+                _raise_upload_failure(exc)
 
         logger.info(
             "upload_asset stored %s as asset %s on %s %s",

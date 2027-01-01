@@ -11,14 +11,13 @@ from functools import partial
 from typing import Annotated, Any, Dict, List, Optional
 
 import httpx
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Fault, Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import (
     OptionalBool,
     PageNumber,
@@ -441,7 +440,7 @@ WRONG usage (will fail):
         search_types = types if types else DEFAULT_SEARCH_TYPES
         invalid = set(search_types) - VALID_SEARCH_TYPES
         if invalid:
-            raise ToolError(
+            raise Refusal(
                 f"Invalid search types: {', '.join(sorted(invalid))}. "
                 f"Valid types: {', '.join(sorted(VALID_SEARCH_TYPES))}"
             )
@@ -540,25 +539,25 @@ WRONG usage:
         try:
             response = httpx.get(url, timeout=5.0)
         except httpx.TimeoutException:
-            raise ToolError(
+            raise Fault(
                 "Documentation search timed out after 5 seconds. Try once "
                 "more; if it still fails, say the docs were unreachable "
                 "rather than guessing."
             )
         except httpx.HTTPError as exc:
-            raise ToolError(
+            raise Fault(
                 f"Documentation search is unreachable ({type(exc).__name__}). "
                 "Say the docs could not be checked rather than guessing."
             )
         if response.status_code != 200:
-            raise ToolError(
+            raise Fault(
                 f"Documentation search returned HTTP {response.status_code}. "
                 "Say the docs could not be checked rather than guessing."
             )
         try:
             body = response.json()
         except ValueError:
-            raise ToolError(
+            raise Fault(
                 "Documentation search returned a response that is not JSON. "
                 "Say the docs could not be checked rather than guessing."
             )
@@ -572,7 +571,7 @@ WRONG usage:
         if raw_results is None:
             raw_results = []
         if not isinstance(body, dict) or not isinstance(raw_results, list):
-            raise ToolError(
+            raise Fault(
                 "Documentation search returned an unexpected response shape. "
                 "Say the docs could not be checked rather than guessing."
             )

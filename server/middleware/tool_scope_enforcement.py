@@ -51,10 +51,10 @@ import logging
 import os
 from typing import Optional
 
-from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 
 from utils.auth_context import get_mcp_scopes
+from utils.fastmcp_errors import Fault, Refusal
 from utils.tool_scopes import ScopeDecision, decide
 
 logger = logging.getLogger(__name__)
@@ -145,7 +145,7 @@ class ToolScopeEnforcementMiddleware(Middleware):
         if tool_name is None:
             # No name means this is not a shape we can authorise. Allowing it
             # would be a bypass, so refuse rather than guess.
-            raise ToolError(
+            raise Fault(
                 "Tool call rejected: the request carried no tool name, so its "
                 "required permissions could not be determined."
             )
@@ -160,7 +160,9 @@ class ToolScopeEnforcementMiddleware(Middleware):
             # Audit-only: observe the population before enforcing on it.
             return await call_next(context)
 
-        raise ToolError(denial_message(tool_name, decision))
+        # A tool without a declared scope is our mistake. A scope the caller lacks is not.
+        kind = Fault if decision.reason == "unmapped_tool" else Refusal
+        raise kind(denial_message(tool_name, decision))
 
 
 def _tool_name(context) -> Optional[str]:

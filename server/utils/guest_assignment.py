@@ -68,7 +68,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
-from fastmcp.exceptions import ToolError
+from utils.fastmcp_errors import Fault, Refusal
 
 # Deliberately permissive, and deliberately not RFC 5322. api-v2's
 # ``ValidGuestEmail`` is the authority: it runs Laravel's ``rfc`` and ``dns``
@@ -107,7 +107,7 @@ def normalize_guest_emails(values: Any, parameter: str = "guests") -> List[str]:
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, (list, tuple)):
-        raise ToolError(
+        raise Refusal(
             f"'{parameter}' must be a list of guest email addresses, e.g. "
             f"{parameter}=[\"person@example.com\"]. Got {type(values).__name__}."
         )
@@ -115,14 +115,14 @@ def normalize_guest_emails(values: Any, parameter: str = "guests") -> List[str]:
     seen: Dict[str, str] = {}
     for entry in values:
         if not isinstance(entry, str) or not entry.strip():
-            raise ToolError(
+            raise Refusal(
                 f"'{parameter}' entries must be non-empty email addresses. "
                 f"Got {entry!r}. Guests are identified by EMAIL, never by a "
                 f"numeric member id -- member ids go in 'users'."
             )
         email = entry.strip()
         if not _LOOKS_LIKE_EMAIL.match(email):
-            raise ToolError(
+            raise Refusal(
                 f"'{email}' is not an email address, so it cannot identify a "
                 f"guest. Guests are identified by email; organization members "
                 f"are identified by numeric id and belong in 'users'."
@@ -160,7 +160,7 @@ def _step_owner_buckets(step: Any) -> Dict[str, List[Any]]:
     buckets: Dict[str, List[Any]] = {}
     for bucket, value in raw.items():
         if not isinstance(value, (list, tuple)):
-            raise ToolError(
+            raise Fault(
                 f"Step '{getattr(step, 'id', '?')}' returned a "
                 f"'{bucket}' bucket that is not a list ({type(value).__name__}). "
                 "Refusing to launch: re-sending an unreadable bucket would "
@@ -256,7 +256,7 @@ def _would_assign_the_run_starter(step: Any, step_id: str, buckets: Dict[str, Li
         # api-v2 emits the key on every step (``StepTransformer::transform``),
         # and server/requirements.txt pins an SDK that carries the field, so
         # None means something upstream changed and a human should look.
-        raise ToolError(
+        raise Fault(
             f"Step '{step_id}' came back with no 'assign_run_starter' value, so "
             "this tool cannot tell whether adding a guest would drop the person "
             "who launched the process. Refusing to launch. api-v2 sends this "
@@ -305,9 +305,9 @@ def build_guest_task_overrides(
         launcher was quietly removed from.
     """
     if not guest_emails:
-        raise ToolError("build_guest_task_overrides called with no guest emails.")
+        raise Fault("build_guest_task_overrides called with no guest emails.")
     if not steps:
-        raise ToolError(
+        raise Refusal(
             "This template has no steps, so there is no task a guest could be "
             "assigned to. A guest cannot be a member of a process itself: "
             "Tallyfy has no such relationship. Add a step, or collect the guest "
@@ -332,7 +332,7 @@ def build_guest_task_overrides(
     for step in steps:
         step_id = getattr(step, "id", None)
         if not step_id:
-            raise ToolError(
+            raise Fault(
                 "A step came back with no id, so the launch payload cannot name "
                 "every step. Refusing: a tasks payload that names only some "
                 "steps makes api-v2 create tasks for those steps ALONE."
@@ -355,7 +355,7 @@ def build_guest_task_overrides(
             # is NOT NULL, so None is an unread value. SDK 3.x read an absent key
             # as False and skipped the step in silence; SDK 4.0 leaves it None.
             # Either guess puts the guest on the wrong set of steps (#1545).
-            raise ToolError(
+            raise Fault(
                 f"Step '{step_id}' came back with no 'allow_guest_owners' value, so "
                 "this tool cannot tell whether a guest may be assigned to it. "
                 "Refusing to launch. Assign the step explicitly with 'tasks' to "
@@ -368,7 +368,7 @@ def build_guest_task_overrides(
             if _would_assign_the_run_starter(step, step_id, buckets):
                 starter_id = _run_starter_id()
                 if starter_id is None:
-                    raise ToolError(
+                    raise Fault(
                         f"Step '{step_id}' assigns whoever launches the process "
                         "and has no assignees of its own, so adding a guest "
                         "would leave the guest as the only owner and silently "
@@ -386,7 +386,7 @@ def build_guest_task_overrides(
         overrides[step_id] = entry
 
     if not accepted:
-        raise ToolError(
+        raise Refusal(
             "Every step in this template has allow_guest_owners disabled, so no "
             "task can be assigned to a guest. Enable guest owners on the steps "
             "the guest should work on, or assign the guest through a kickoff "

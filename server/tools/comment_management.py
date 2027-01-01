@@ -7,13 +7,12 @@ import logging
 import re
 from typing import List, Optional
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import (
     CommentId,
     GenericDict,
@@ -456,7 +455,7 @@ CORRECT usage:
             Created comment object
         """
         if not content or not content.strip():
-            raise ToolError("content cannot be empty")
+            raise Refusal("content cannot be empty")
 
         effective_content = content.strip()
 
@@ -612,7 +611,7 @@ CORRECT usage:
             Updated comment object
         """
         if not content or not content.strip():
-            raise ToolError("content cannot be empty")
+            raise Refusal("content cannot be empty")
 
         effective_content = content.strip()
 
@@ -702,7 +701,7 @@ CORRECT usage:
             Created issue comment object
         """
         if not content or not content.strip():
-            raise ToolError("content cannot be empty")
+            raise Refusal("content cannot be empty")
 
         # run_id intentionally not forwarded — write endpoint only needs task_id.
         api_key, org_id = get_authenticated_credentials()

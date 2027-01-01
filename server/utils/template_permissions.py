@@ -70,6 +70,8 @@ from tallyfy.models import (
 )
 
 from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
     _extract_api_message,
     _is_login_problem_403,
     classify_tool_error,
@@ -137,7 +139,7 @@ def one_change_at_a_time(org_id: str, template_id: str) -> Iterator[None]:
     """Keep two changes to the same template apart, or refuse the second if the first is slow."""
     lock = _CHANGE_LOCKS[hash((org_id, template_id)) % len(_CHANGE_LOCKS)]
     if not lock.acquire(timeout=CHANGE_WAIT_SECONDS):
-        raise ToolError(
+        raise Refusal(
             f"Nothing was sent: another change to the permissions of template {template_id} is "
             f"still running. Wait for it to finish, then repeat this change."
         )
@@ -579,7 +581,7 @@ def refusal(error: TallyfyError, template_id: str, changing: bool) -> Optional[T
     if changing:
         text += " Nothing was changed."
     logger.warning(f"Template permissions for {template_id} answered {status}: {api_msg}")
-    return cast(ToolError, tag_error_class(ToolError(text), classify_tool_error(error, status)))
+    return tag_error_class(Refusal(text), classify_tool_error(error, status))
 
 
 def names_refused(error: TallyfyError) -> bool:
@@ -590,7 +592,7 @@ def names_refused(error: TallyfyError) -> bool:
 def unconfirmed(template_id: str, reason: str) -> ToolError:
     """The change was accepted but could not be read back, so the result is not confirmed."""
     logger.warning(f"Template permissions for {template_id} changed but not read back: {reason}")
-    return ToolError(
+    return Fault(
         f"Tallyfy accepted the change to template {template_id}, but reading its permissions "
         f"back failed, so the result is not confirmed: {reason} Read them "
         f"with get_template_permissions before changing this template again."

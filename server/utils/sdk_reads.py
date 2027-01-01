@@ -22,10 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Any, Callable, List
 
-from fastmcp.exceptions import ToolError
-
 from constants import SDK_READ_THREADS
-from utils.fastmcp_errors import ERROR_CLASS_UPSTREAM_ERROR, tag_error_class
+from utils.fastmcp_errors import ERROR_CLASS_UPSTREAM_ERROR, Fault, tag_error_class
 
 
 def required_list(value: Any, what: str) -> List[Any]:
@@ -38,7 +36,7 @@ def required_list(value: Any, what: str) -> List[Any]:
     if isinstance(value, (list, tuple)):
         return list(value)
     raise tag_error_class(
-        ToolError(
+        Fault(
             f"Tallyfy's answer did not include {what}, so this tool cannot tell "
             f"them apart from none at all. Nothing was assumed and nothing was "
             f"changed. Try again."

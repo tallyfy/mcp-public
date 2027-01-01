@@ -6,13 +6,12 @@ Tools for managing organization groups
 from functools import partial
 from typing import List, Optional
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import (
     GenericDict,
     GenericList,
@@ -238,7 +237,7 @@ CORRECT usage:
             Created group object
         """
         if not description or not description.strip():
-            raise ToolError(
+            raise Refusal(
                 "description is required and cannot be empty. The Tallyfy API "
                 "rejects a group create without one. Provide a short description "
                 "of the group's purpose."

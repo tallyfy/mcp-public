@@ -6,13 +6,18 @@ Standardized error handling patterns for MCP tools
 import logging
 import re
 from functools import wraps
+from http.client import responses
 from typing import Any, Optional
 
 import sentry_sdk
 from fastmcp.exceptions import ToolError
-from tallyfy import TallyfyError
+from tallyfy import TallyfyError, TallyfyIndeterminateError
 
-from constants import TOOL_ERROR_CLASS_ATTR, TOOL_ERROR_CLASSES
+from constants import (
+    SENTRY_ENVIRONMENT,
+    TOOL_ERROR_CLASS_ATTR,
+    TOOL_ERROR_CLASSES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +355,8 @@ def is_probe_accepted(error: BaseException) -> bool:
 
 
 def _unreadable_answer_hint(error: BaseException) -> str:
-    """What the caller should do after an unreadable answer, or '' otherwise."""
+    """What the caller should do after an unreadable answer, or after a write that
+    ended in a server error, or '' otherwise."""
     if isinstance(error, PROBE_ACCEPTED_ERROR_TYPES):
         return (
             " Tallyfy accepted a request it should have refused, so something may"
@@ -366,6 +372,12 @@ def _unreadable_answer_hint(error: BaseException) -> str:
             " Tallyfy answered, in a shape this server could not read. If this"
             " was a change, it may have been applied: read it back before"
             " trying again."
+        )
+    if isinstance(error, TallyfyIndeterminateError) and error.response_data is not None:
+        # The SDK says so in the text of the error, and the message comes from the answer.
+        return (
+            " (Tallyfy may have applied this change before it failed:"
+            " read it back before trying again.)"
         )
     return ""
 
@@ -449,6 +461,28 @@ def read_error_class(error: BaseException) -> Optional[str]:
     return value if value in TOOL_ERROR_CLASSES else None
 
 
+class Refusal(ToolError):
+    """A normal answer to a call that this server or Tallyfy could not accept (#729, #2001).
+
+    The call asked for what is not there, is not allowed, is past a limit or is
+    written wrongly. Nobody has to mend anything, so it must not become a Sentry
+    event: this server makes none, and ``middleware/expected_tool_errors.py`` tells
+    the chat host, which logs the call at WARNING.
+    """
+
+
+class Fault(ToolError):
+    """Something broke that a person may have to mend (#729, #2001).
+
+    Tallyfy did not answer, or its answer cannot be right, or this server is not
+    set up. The chat host logs the call at ERROR, which is a Sentry event.
+
+    Every error that this server raises for a tool call is a ``Refusal`` or a
+    ``Fault``, never a bare ``ToolError``, so its author says which one it is
+    (``tests/unit/server/test_every_tool_error_says_its_kind.py``).
+    """
+
+
 def step_not_in_template(
     error: BaseException, template_id: str, step_id: str
 ) -> Optional[ToolError]:
@@ -480,7 +514,7 @@ def step_not_in_template(
         return None
     logger.warning(f"Step {step_id} is not in template {template_id}")
     return tag_error_class(
-        ToolError(
+        Refusal(
             f"Step {step_id} is not a step of template {template_id}. "
             f"Read this template's step ids with get_template_steps("
             f"template_id='{template_id}'), and check the step id came from this "
@@ -496,7 +530,8 @@ def step_not_in_template(
 #
 # A member of this set is a definitive answer from api-v2 that is not a fault
 # of this server. It is logged at WARNING and creates no Sentry event. Anything
-# else, INCLUDING a missing status, is logged at ERROR.
+# else, INCLUDING a missing status, is logged at ERROR. The one exception is a
+# 530 on staging (`is_staging_tunnel_down`, below).
 #
 #   400  the client's own input was missing, e.g. MissingOrgIdError when no
 #        X-Organization-ID header, JWT claim or env var is present (Sentry
@@ -562,6 +597,17 @@ def step_not_in_template(
 # whole value is that the first 423 in production does not page, and landed
 # afterwards the noise has already happened.
 EXPECTED_UPSTREAM_STATUSES = (400, 401, 402, 403, 404, 409, 422, 423)
+
+
+def is_staging_tunnel_down(status: Any) -> bool:
+    """Whether Cloudflare had no tunnel to a staging Tallyfy API, its status 530.
+
+    Staging is restarted and its tunnel drops as a matter of course (Sentry
+    MCP-SERVER-6G, 6H and 6J), so there it is no fault of this server. In
+    production the same answer is an outage and stays an ERROR. So do 520 to 527
+    everywhere, because they can mean an API that crashed or is too slow.
+    """
+    return SENTRY_ENVIRONMENT == "staging" and status == 530
 
 
 _MAX_FIELD_ERRORS = 12
@@ -913,6 +959,35 @@ def _structured_error_hint(envelope: dict) -> str:
     return template.format(pool_type=pool_type)
 
 
+def _in_place_of_the_text(error: BaseException) -> Optional[str]:
+    """What to say of a failure when the text of its error holds more than its kind, or None (#1996).
+
+    Such a text goes to our own log only: Sentry gets it neither from here nor from the chat host.
+    """
+    if isinstance(error.__cause__, OSError):
+        # No answer came (every error of requests is an OSError). The SDK writes the whole address of
+        # the call, which can hold the words of a search or the mail address of a guest. The chat host
+        # reads the rest to know a lost connection.
+        return re.sub(r"(?:https?:/)?/\S+", "(address left out)", str(error))
+    tripped = re.match(r"Failed to [^(:]+", str(error))
+    if tripped and error.__context__:
+        # The SDK tripped over an answer, and writes what it was called with.
+        return f"{tripped.group().strip()} ({type(error.__context__).__name__})"
+    answer = getattr(error, "response_data", None)
+    if (
+        isinstance(answer, str)
+        and getattr(error, "status_code", None) not in EXPECTED_UPSTREAM_STATUSES
+        and not is_unreadable_answer(error)
+    ):
+        # A fault of Tallyfy, or of Cloudflare before it. The text holds that answer, whole or cut short.
+        what = "a web page or plain text in place of data" if answer.strip() else "an empty answer"
+        return f"Tallyfy sent {what} ({responses.get(error.status_code, error.status_code)})"
+    if isinstance(error, TallyfyIndeterminateError) and error.status_code and not is_unreadable_answer(error):
+        # The SDK adds the address of the call, and advice that _unreadable_answer_hint gives already.
+        return f"API request failed with status {error.status_code}"
+    return None
+
+
 def _extract_api_message(error: TallyfyError) -> str:
     """
     Extract a clean, user-facing message from a TallyfyError.
@@ -933,10 +1008,11 @@ def _extract_api_message(error: TallyfyError) -> str:
     structured error inherits the fix.
 
     Internal system details (SQL queries, stack traces, file paths) are
-    stripped before returning — the full error is already in logs/Sentry.
+    stripped before returning — the full error is already in our own log.
     """
     response_data = getattr(error, "response_data", None)
     envelope = _structured_error_envelope(response_data)
+    in_its_place = _in_place_of_the_text(error)
 
     # The per-field ``errors`` block is the only part that names the offending
     # field, so it must survive regardless of which source supplies the message.
@@ -951,8 +1027,13 @@ def _extract_api_message(error: TallyfyError) -> str:
         hint = _structured_error_hint(envelope)
         if hint:
             message = f"{message} {hint}"
-    elif isinstance(response_data, dict) and "message" in response_data:
-        message = _sanitize_api_error(response_data["message"])
+    elif isinstance(response_data, dict) and ("message" in response_data or isinstance(response_data.get("detail"), str)):
+        said = response_data.get("message", response_data.get("detail"))
+        # The message can be null, and then only the words are made up here. is_credential_401 must still
+        # fail on it: its callers take that failure to mean "not a login problem".
+        message = _sanitize_api_error(said) if isinstance(said, str) else _GENERIC_ERROR
+    elif in_its_place:
+        message = in_its_place
     else:
         # Strip the SDK's "API request failed with status NNN: " prefix
         raw = str(error)
@@ -1005,7 +1086,8 @@ def handle_tallyfy_errors(operation_name: str):
             except TallyfyError as e:
                 # See EXPECTED_UPSTREAM_STATUSES for what each member means and
                 # why it is there. A status OUTSIDE that set, and a MISSING
-                # status, are both logged at ERROR and reach Sentry.
+                # status, are both logged at ERROR and reach Sentry, except a
+                # 530 on staging (is_staging_tunnel_down).
                 #
                 # The one exception to "a missing status logs at ERROR" is a
                 # pre-flight payload rejection, which never reached Tallyfy at
@@ -1015,7 +1097,9 @@ def handle_tallyfy_errors(operation_name: str):
                 # must keep paging. See is_preflight_payload_error (#835).
                 status = getattr(e, "status_code", None)
                 preflight = is_preflight_payload_error(e)
+                expected = False  # a branch that forgets this stays an ERROR in the chat host
                 if preflight:
+                    expected = True
                     logger.warning(
                         f"{operation_name} rejected before sending "
                         f"({type(e).__name__}): {e}"
@@ -1023,10 +1107,12 @@ def handle_tallyfy_errors(operation_name: str):
                 elif is_ambiguous_match(e) or is_answered_not_found(e):
                     # api-v2 answered; the caller's name matched several
                     # things, or what it named is not there. Not an outage.
+                    expected = True
                     logger.warning(
                         f"{operation_name} answered ({type(e).__name__}): {e}"
                     )
-                elif status in EXPECTED_UPSTREAM_STATUSES:
+                elif status in EXPECTED_UPSTREAM_STATUSES or is_staging_tunnel_down(status):
+                    expected = True
                     logger.warning(f"{operation_name} returned {status}: {e}")
                 else:
                     # Set Sentry tags so LoggingIntegration event has context
@@ -1034,23 +1120,31 @@ def handle_tallyfy_errors(operation_name: str):
                     sentry_sdk.set_tag("error_type", "tallyfy_api")
                     if status:
                         sentry_sdk.set_tag("http_status", str(status))
-                    # Attach the API response body so it's visible in Sentry
-                    # (the HTTP breadcrumb's `reason` field gets server-side
-                    # scrubbed to [Filtered]; this context survives scrubbing)
+                    # What the API answered: its message and the names of its fields. The
+                    # values, and the text of some errors, can be data of a customer, so
+                    # they go to our own log only (#1996).
                     response_data = getattr(e, "response_data", None)
+                    fields = sorted(response_data) if isinstance(response_data, dict) else type(response_data).__name__
+                    error_text, message = str(e), _extract_api_message(e)
+                    if _in_place_of_the_text(e) or isinstance(e, TallyfyIndeterminateError):
+                        error_text = f"{type(e).__name__} with status {status}. {message}"
                     sentry_sdk.set_context("api_response", {
                         "status_code": status,
-                        "message": _extract_api_message(e),
-                        "response_body": str(response_data)[:2000] if response_data else None,
+                        "message": message,
+                        "fields": fields,
                     })
+                    if response_data is not None:
+                        logger.info(f"What Tallyfy answered to {operation_name}: {str(response_data)[:2000]}")
+                    elif error_text != str(e):
+                        logger.info(f"The whole error of {operation_name}: {str(e)[:2000]}")
                     # logger.error triggers Sentry via LoggingIntegration — no explicit capture needed
                     if is_unreadable_answer(e):
                         logger.error(
                             f"Tallyfy answered {operation_name} in a shape the SDK "
-                            f"could not read ({type(e).__name__}): {e}"
+                            f"could not read ({type(e).__name__}): {error_text}"
                         )
                     else:
-                        logger.error(f"Tallyfy API error in {operation_name}: {e}")
+                        logger.error(f"Tallyfy API error in {operation_name}: {error_text}")
 
                 # A 401, and the few 403s whose emitter says the token is the
                 # problem, mean a new login can help, so a re-authentication hint
@@ -1101,8 +1195,10 @@ def handle_tallyfy_errors(operation_name: str):
                             known_message=is_known_401_message(e),
                         )
 
+                    # A Fault although this server logged a WARNING: the chat
+                    # host has to see that its login stopped working.
                     raise tag_error_class(
-                        ToolError(
+                        Fault(
                             f"Could not {operation_name}: {api_msg} "
                             f"{_auth_error_hint(decision)}"
                         ),
@@ -1112,8 +1208,11 @@ def handle_tallyfy_errors(operation_name: str):
                 # Raise descriptive ToolError carrying the API's own message only.
                 # Deliberately NO HTTP status code in the text: see
                 # _build_error_message's docstring above, which is the contract.
+                # Every branch above that logged a WARNING is a Refusal, so the
+                # chat host logs one as well (#729).
+                kind = Refusal if expected else Fault
                 raise tag_error_class(
-                    ToolError(
+                    kind(
                         _build_error_message(operation_name, e)
                         + _unreadable_answer_hint(e)
                     ),
@@ -1146,7 +1245,7 @@ def handle_tallyfy_errors(operation_name: str):
                 # User-facing message without internal details (type, traceback, etc.)
                 # Full context is already captured in the log/Sentry above
                 raise tag_error_class(
-                    ToolError(
+                    Fault(
                         f"Could not {operation_name}: {_sanitize_api_error(str(e))}"
                     ),
                     ERROR_CLASS_INTERNAL_ERROR,

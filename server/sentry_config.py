@@ -1,9 +1,11 @@
 """Sentry configuration for MCP Server component."""
 
 import logging
+import re
 import sys
 
 import sentry_sdk
+from fastmcp.exceptions import ToolError
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 
@@ -116,9 +118,76 @@ def is_unknown_tool_call(exc) -> bool:
     return False
 
 
+# The only request headers that go along with an event. Any other header can hold a login, or say who
+# and where a person is, and a new one would pass a list of what to take out (#1996).
+KEPT_HEADERS = frozenset({
+    "host", "user-agent", "content-type", "content-length", "cf-ray", "x-organization-id",
+})
+
+
+def keep_named_request_parts(event):
+    """Leave the request of an event its address, its method and the kept headers, and nothing else."""
+    request = event.get("request")
+    if isinstance(request, dict):
+        event["request"] = {part: request[part] for part in ("url", "method", "headers") if part in request}
+        if request.get("headers"):
+            event["request"]["headers"] = {
+                name: value for name, value in request["headers"].items() if name.lower() in KEPT_HEADERS
+            }
+
+
+# What the Sentry library itself writes about a web call, a Redis command and a program we start. Each holds
+# a whole address, key or command line, and the path of a call to Tallyfy can hold a mail address (#1996).
+CALLS_IT_WRITES = frozenset({"httplib", "redis", "subprocess", "http.client", "db.redis"})
+
+
+def keep_named_call_parts(data):
+    """The method, the status and the host of a web call, and nothing of any other call."""
+    kept = {part: data[part] for part in ("http.method", "http.response.status_code") if part in data}
+    host = re.match(r"https?://(?:[^/?#]*@)?([^/?#]+)", str(data.get("url")))
+    if host:
+        kept["url"] = host.group(1)
+    return kept
+
+
+def drop_arguments_from_spans(event):
+    """Take the arguments of a tool, and all but the named parts of a call, off every span of a trace.
+
+    An error inside a trace carries the first span of it. Traces are off (SENTRY_TRACES_SAMPLE_RATE).
+    This is for the day someone switches them on.
+    """
+    root = (event.get("contexts") or {}).get("trace") or {}
+    for span in [root, *(event.get("spans") or [])]:
+        if span.get("op") in CALLS_IT_WRITES:
+            span.pop("description", None)
+            span.pop("tags", None)
+            span["data"] = keep_named_call_parts(span.get("data") or {})
+        elif span.get("data"):
+            span["data"] = {
+                name: value for name, value in span["data"].items()
+                if name != "http.query" and not name.startswith("mcp.request.argument.")
+            }
+
+
+def keep_no_words(crumb, hint):
+    """Send a log line as its place in the code, and a web call as its method, status and host.
+
+    Both can hold what a person typed, such as the arguments of a tool. The words of the line stay
+    in the log of the container.
+    """
+    record = (hint or {}).get("log_record")
+    if record is not None:
+        crumb["message"] = f"{record.filename}:{record.lineno} in {record.funcName}"
+        crumb["data"] = {}
+    elif crumb.get("category") in CALLS_IT_WRITES:
+        crumb.pop("message", None)
+        crumb["data"] = keep_named_call_parts(crumb.get("data") or {})
+    return crumb
+
+
 def filter_metrics_transactions(event, hint):
     """
-    Filter out /metrics endpoint transactions from Sentry.
+    Filter out /metrics endpoint transactions from Sentry, and clean the rest.
 
     Prometheus scrapes /metrics every few seconds, generating high-volume
     transaction noise that doesn't provide actionable insights.
@@ -137,6 +206,9 @@ def filter_metrics_transactions(event, hint):
         # Drop /metrics transactions (e.g., "GET /metrics")
         if "/metrics" in transaction_name:
             return None
+
+        keep_named_request_parts(event)
+        drop_arguments_from_spans(event)
 
     return event
 
@@ -176,11 +248,15 @@ def init_sentry_server():
         traces_sample_rate=traces_sample_rate,
         profiles_sample_rate=profiles_sample_rate,
         send_default_pii=False,
+        # A frame or a request body can hold a login or a customer's data, under a name no scrubber knows.
+        include_local_variables=False,
+        max_request_body_size="never",
         before_send=scrub_tool_arguments,
         before_send_transaction=filter_metrics_transactions,
+        before_breadcrumb=keep_no_words,
         # Ignore FastMCP-specific errors
         ignore_errors=[
-            "ToolError",  # FastMCP tool errors are handled
+            ToolError,  # The chat host reports it. The class, not its name, so that a Refusal and a Fault count
             "ValidationError",  # Validation errors are expected
         ],
     )
@@ -222,6 +298,11 @@ def scrub_tool_arguments(event, hint):
         msg = (event.get("logentry") or {}).get("message") or event.get("message", "")
         if "Error calling tool" in msg:
             return None
+
+    # Drop the SDK's own error line. It writes one when it trips over an answer, with what it was called
+    # with, such as a mail address. handle_tallyfy_errors reports the same failure without that (#1996).
+    if (event.get("logger") or "").startswith("tallyfy."):
+        return None
 
     # Drop the uvicorn lifespan shutdown traceback. On SIGTERM uvicorn cancels
     # the lifespan task, and Starlette's `lifespan` is sitting in `await
@@ -301,22 +382,8 @@ def scrub_tool_arguments(event, hint):
                     if key in op:
                         op[key] = "[REDACTED]"
 
-    # Scrub request headers
-    if "request" in event:
-        request = event["request"]
-        if "headers" in request:
-            sensitive_headers = ["Authorization", "Cookie", "X-Api-Key"]
-            for header in sensitive_headers:
-                if header in request["headers"]:
-                    request["headers"][header] = "[REDACTED]"
-                # Also check lowercase
-                header_lower = header.lower()
-                if header_lower in request["headers"]:
-                    request["headers"][header_lower] = "[REDACTED]"
-
-        # Scrub cookies
-        if "cookies" in request and request["cookies"]:
-            request["cookies"] = {k: "[REDACTED]" for k in request["cookies"]}
+    keep_named_request_parts(event)
+    drop_arguments_from_spans(event)
 
     # Scrub contexts
     if "contexts" in event:

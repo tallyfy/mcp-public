@@ -3,13 +3,12 @@ Folder Management Tools
 Tools for discovering and managing organization folders
 """
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Fault, Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import (
     FolderId,
     FolderName,
@@ -52,7 +51,7 @@ def _normalize_folder_type(folder_type: str | None) -> str:
         return "checklist"
     resolved = _FOLDER_TYPE_ALIASES.get(str(folder_type).strip().lower())
     if resolved is None:
-        raise ToolError(
+        raise Refusal(
             f"folder_type must be 'checklist' (template folder) or 'run' "
             f"(process folder), got {folder_type!r}"
         )
@@ -81,7 +80,7 @@ def _require_matching_folder_type(sdk, org_id: str, folder_id: str, folder_type:
     folder = sdk.folders.get_folder(org_id, folder_id)
     actual = getattr(folder, "folder_type", None)
     if actual not in ("run", "checklist"):
-        raise ToolError(
+        raise Fault(
             f"Could not read the type of folder {folder_id}, so nothing was filed. "
             "Check the id with get_template_folders() or get_process_folders()."
         )
@@ -91,7 +90,7 @@ def _require_matching_folder_type(sdk, org_id: str, folder_id: str, folder_type:
             if folder_type == "run"
             else ("template", "process", "get_template_folders()")
         )
-        raise ToolError(
+        raise Refusal(
             f"Folder {folder_id} is a {have} folder and cannot hold a {wanted}. "
             f"Nothing was filed. Pick a {wanted} folder from {finder}."
         )
@@ -386,7 +385,7 @@ treat it as already-done, not as a failure to retry.
         """
         folder_type = _OBJECT_TYPE_TO_FOLDER_TYPE.get(object_type)
         if folder_type is None:
-            raise ToolError(
+            raise Refusal(
                 f"object_type must be 'run' (process) or 'checklist'/'template', got {object_type!r}"
             )
         api_key, org_id = get_authenticated_credentials()

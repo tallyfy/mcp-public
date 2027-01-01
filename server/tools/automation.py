@@ -8,7 +8,6 @@ import logging
 import time
 from typing import Annotated, Callable
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -39,7 +38,12 @@ from utils.authoring_payloads import (
     AutomationRuleUpdateData,
     documented_payload,
 )
-from utils.fastmcp_errors import handle_tallyfy_errors, step_not_in_template
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    handle_tallyfy_errors,
+    step_not_in_template,
+)
 from utils.fastmcp_types import (
     AutomationId,
     GenericDict,
@@ -371,17 +375,17 @@ def register_automation_tools(mcp):
         `internal_error` (mcp#1056). Both failure shapes now name their fix.
         """
         if _is_object_id(value):
-            raise ToolError(
+            raise Refusal(
                 f"{where} carries {value!r}, which is a 32-character Tallyfy "
                 f"object id, not a user id. User ids are integers. "
                 f"{_FIELD_REF_HINT}"
             )
         if isinstance(value, bool):
-            raise ToolError(f"{where} must be an integer user id - got {value!r}.")
+            raise Refusal(f"{where} must be an integer user id - got {value!r}.")
         try:
             return int(value)
         except (TypeError, ValueError):
-            raise ToolError(
+            raise Refusal(
                 f"{where} must be an integer user id - got {value!r}. Use "
                 f'"guests" for an email address, "groups" for a group id.'
             )
@@ -404,11 +408,11 @@ def register_automation_tools(mcp):
             "get_organization_users. An escalation cannot go to a guest."
         )
         if _is_object_id(value):
-            raise ToolError(
+            raise Refusal(
                 f"assignees.users carries {value!r}, which is a 32-character "
                 f"Tallyfy object id, not a member id. {hint}"
             )
-        raise ToolError(
+        raise Refusal(
             f"assignees.users must hold integer member ids - got {value!r}. {hint}"
         )
 
@@ -429,7 +433,7 @@ def register_automation_tools(mcp):
         has_type = bool(act.get("actionable_type"))
         if has_id != has_type:
             missing = "actionable_type" if has_id else "actionable_id"
-            raise ToolError(
+            raise Refusal(
                 f"actionable_id and actionable_type must be sent together; "
                 f"{missing} is missing. actionable_type is \"kickoff\" for a "
                 f'kickoff field, "field" for a form field on a step, or "step" '
@@ -440,12 +444,12 @@ def register_automation_tools(mcp):
             return
 
         if not _is_object_id(act["actionable_id"]):
-            raise ToolError(
+            raise Refusal(
                 f"actionable_id must be a 32-character hex id with no hyphens - "
                 f"got {act['actionable_id']!r}."
             )
         if act["actionable_type"] not in ("Capture", "Prerun", "Step"):
-            raise ToolError(
+            raise Refusal(
                 f"actionable_type must be \"kickoff\", \"field\" or \"step\" - "
                 f"got {raw_type!r}."
             )
@@ -453,7 +457,7 @@ def register_automation_tools(mcp):
             act.get("action_type") == "assignment"
             and act["actionable_type"] not in _ASSIGNMENT_ACTIONABLE_TYPES
         ):
-            raise ToolError(
+            raise Refusal(
                 "an assignment action cannot take its assignees from a step; "
                 'actionable_type must be "kickoff" or "field" and must name an '
                 "assignee-picker (assignees_form) field, or a text field "
@@ -480,7 +484,7 @@ def register_automation_tools(mcp):
         # than copied so the build tool and the validator cannot disagree.
         if _has_assignees(act):
             return
-        raise ToolError(
+        raise Refusal(
             "an assignment action must say who to assign. Either "
             '"assignees": {"users": [<int>], "guests": ["<email>"], '
             '"groups": ["<id>"]} with at least one entry, or a field reference '
@@ -498,7 +502,7 @@ def register_automation_tools(mcp):
             return
         problems = escalation_problems(act)
         if problems:
-            raise ToolError(
+            raise Refusal(
                 "an escalation action " + "; it ".join(problems) + ". Send "
                 '"assignees": {"users": [<member id>], "groups": ["<group id>"]} '
                 'with at least one entry, and "comment_content": "<the text>".'
@@ -511,7 +515,7 @@ def register_automation_tools(mcp):
 
         accepted = _ACTION_VERBS_BY_TYPE.get(at)
         if accepted is None:
-            raise ToolError(
+            raise Refusal(
                 f"action_type must be one of "
                 f"{', '.join(sorted(_ACTION_VERBS_BY_TYPE))} - got {at!r}."
             )
@@ -530,7 +534,7 @@ def register_automation_tools(mcp):
         )
         if owner:
             message += f" The verb {av!r} belongs to action_type '{owner}'."
-        raise ToolError(message)
+        raise Refusal(message)
 
     def _validate_deadline(act: dict) -> None:
         """A deadline action needs a COMPLETE {value, option, unit} object."""
@@ -538,27 +542,27 @@ def register_automation_tools(mcp):
             return
         dl = act.get("deadline")
         if not isinstance(dl, dict):
-            raise ToolError(
+            raise Refusal(
                 'A deadline action requires a complete deadline object: '
                 '{"value": <int>, "unit": "minutes|hours|days|weeks|months", '
                 '"option": "before|from"}. All three keys are required together.'
             )
         missing = [k for k in ("value", "unit", "option") if dl.get(k) in (None, "")]
         if missing:
-            raise ToolError(
+            raise Refusal(
                 f"deadline is missing required key(s): {', '.join(missing)}. "
                 'All of value, unit and option must be sent together, e.g. '
                 '{"value": 3, "unit": "days", "option": "from"}.'
             )
         if not isinstance(dl["value"], int) or isinstance(dl["value"], bool):
-            raise ToolError(f"deadline.value must be an integer - got {dl['value']!r}.")
+            raise Refusal(f"deadline.value must be an integer - got {dl['value']!r}.")
         if dl["unit"] not in _DEADLINE_UNITS:
-            raise ToolError(
+            raise Refusal(
                 f"deadline.unit must be one of {', '.join(_DEADLINE_UNITS)} "
                 f"- got {dl['unit']!r}."
             )
         if dl["option"] not in _DEADLINE_OPTIONS:
-            raise ToolError(
+            raise Refusal(
                 f"deadline.option must be one of {', '.join(_DEADLINE_OPTIONS)} "
                 f"- got {dl['option']!r}. 'before' counts backwards from the "
                 f"anchor, 'from' counts forwards."
@@ -571,7 +575,7 @@ def register_automation_tools(mcp):
             at = act.get("action_type", "")
             if at:
                 if at.lower() in _UNSUPPORTED_ACTION_TYPES:
-                    raise ToolError(_UNSUPPORTED_ACTION_TYPES[at.lower()])
+                    raise Refusal(_UNSUPPORTED_ACTION_TYPES[at.lower()])
                 resolved = _ACTION_TYPE_MAP.get(at.lower())
                 if resolved:
                     act["action_type"] = resolved
@@ -703,7 +707,7 @@ def register_automation_tools(mcp):
             if logic is not None:
                 normalized_logic = str(logic).strip().lower()
                 if normalized_logic not in _CONDITION_LOGIC_VALUES:
-                    raise ToolError(
+                    raise Refusal(
                         f"condition 'logic' must be 'and' or 'or' - got {logic!r}."
                     )
                 cond["logic"] = normalized_logic
@@ -818,7 +822,7 @@ def register_automation_tools(mcp):
             )
             if len(submitted) >= len(stored):
                 continue
-            raise ToolError(
+            raise Refusal(
                 f"Refusing to update: you sent {len(submitted)} {stored_key} where "
                 f"{len(stored)} are stored. This PUT REPLACES the list wholesale, so "
                 f"Tallyfy would permanently delete the {len(stored) - len(submitted)} "
@@ -846,7 +850,7 @@ def register_automation_tools(mcp):
 
         normalized = str(logic).strip().lower()
         if normalized not in _CONDITION_LOGIC_VALUES:
-            raise ToolError(
+            raise Refusal(
                 f"condition_logic must be 'and' or 'or' - got {logic!r}."
             )
         for cond in automation_data.get("conditions") or []:
@@ -953,14 +957,14 @@ Use "actions" (NOT "then_actions"). "alias" (rule name) is filled in if omitted.
             Created AutomatedAction object data
         """
         if "conditions" not in automation_data:
-            raise ToolError(
+            raise Refusal(
                 "automation_data must contain a 'conditions' key defining when the rule triggers. "
                 "Example: {\"conditions\": [{\"conditionable_id\": \"a1b2c3d4e5f6789012345678901234ef\", "
                 "\"conditionable_type\": \"step\", \"operation\": \"completed\", \"statement\": null, "
                 "\"logic\": \"and\"}], \"actions\": [...]}"
             )
         if "actions" not in automation_data:
-            raise ToolError(
+            raise Refusal(
                 "automation_data must contain an 'actions' key (NOT 'then_actions') defining what happens when conditions are met. "
                 "Example: {\"conditions\": [...], \"actions\": [{\"action_type\": \"visibility\", "
                 "\"action_verb\": \"show\", \"target_step_id\": \"a1b2c3d4e5f6789012345678901234ef\"}]}"
@@ -1336,7 +1340,7 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
             metadata; in parts by rule_offset when it exceeds the result ceiling
         """
         if rule_offset < 0:
-            raise ToolError(f"rule_offset must be 0 or more, got {rule_offset}.")
+            raise Refusal(f"rule_offset must be 0 or more, got {rule_offset}.")
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             template = sdk.templates.get_template(org_id, template_id=template_id)
@@ -1364,7 +1368,7 @@ REQUIRED: 'template_id'. OPTIONAL: 'rule_offset', only as a "_truncated" marker 
             _escalation_text_whole(automations, whole_rules)
             redundant_groups = _detect_redundant_groups(whole_rules)
             if rule_offset and rule_offset >= len(automations):
-                raise ToolError(
+                raise Refusal(
                     f"rule_offset={rule_offset} is past the end: this template has "
                     f"{len(automations)} automation rules, so the largest valid "
                     f"rule_offset is {max(len(automations) - 1, 0)}."
@@ -1850,7 +1854,7 @@ REQUIRED: 'template_id'. Never call without it.""",
                     is_out_of_time=_time_to_walk(began),
                 )
             except NotATemplateDocument as exc:
-                raise ToolError(str(exc))
+                raise Fault(str(exc))
             report["mermaid"] = render_mermaid(document, *steps_to_mark(report["findings"]))
             return ToolResult(content=report, structured_content=None)
 
@@ -1930,7 +1934,7 @@ REQUIRED: 'template_id'. Never call without it.""",
                 # Fail with the available labels rather than guessing. A silently
                 # ignored answer produces a confident report about a scenario the
                 # user did not ask for.
-                raise ToolError(str(exc))
+                raise Refusal(str(exc))
             except NotATemplateDocument as exc:
-                raise ToolError(str(exc))
+                raise Fault(str(exc))
             return ToolResult(content=report, structured_content=None)

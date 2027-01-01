@@ -37,6 +37,7 @@ from middleware import (
     ConnectMembershipCheck,
     DiscoverWithoutAuth,
     DownstreamAuthChallengeMiddleware,
+    ExpectedToolErrorsMiddleware,
     RateLimitMiddleware,
     RemovedToolHintsMiddleware,
     RequestLoggingMiddleware,
@@ -236,6 +237,10 @@ register_template_mapping_validation_tools(mcp)
 register_org_context_tools(mcp)
 register_file_management_tools(mcp)
 register_automation_history_tools(mcp)
+
+# Tell the client which tool errors this server expected (#729). Added first, so it
+# is outermost and also sees what the two middlewares below refuse (#2001).
+mcp.add_middleware(ExpectedToolErrorsMiddleware())
 
 # Enforce the token's mcp_scopes per tool (#559). This is a FastMCP TOOL
 # middleware, so it is added here with mcp.add_middleware() rather than to the

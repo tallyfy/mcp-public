@@ -54,10 +54,10 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import unquote
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 
 from utils.auth_context import get_user_id_from_token
+from utils.fastmcp_errors import Fault, Refusal
 from utils.shared_store import SharedStore, get_store
 
 CONFIRM_SECONDS = 15 * 60
@@ -146,14 +146,14 @@ def preview_first(
     """
     user_id = get_user_id_from_token()
     if not user_id:
-        raise ToolError("Nothing was changed. This login does not say who is asking, so the change cannot be confirmed.")
+        raise Fault("Nothing was changed. This login does not say who is asking, so the change cannot be confirmed.")
     person = f"{org_id}:{user_id}"
     what = json.dumps([arguments, change], sort_keys=True, default=str)
     given = (confirmation_id or "").strip()
     if given:
         problem = CONFIRMATIONS.take(tool, person, what, given, time.time())
         if problem:
-            raise ToolError(_REFUSED[problem])
+            raise Refusal(_REFUSED[problem])
         return None
     return ToolResult(
         content={

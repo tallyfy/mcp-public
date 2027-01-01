@@ -6,9 +6,8 @@ Single-page fetcher for SDK list methods.
 import math
 from typing import Any, Callable, Dict, List, Optional
 
-from fastmcp.exceptions import ToolError
-
 from constants import DEFAULT_PAGE_SIZE
+from utils.fastmcp_errors import Refusal
 from utils.sdk_serializer import (
     MAX_RESULT_BYTES,
     _encoded_len,
@@ -141,7 +140,7 @@ def shape_page(
                     record.pop(field, None)
 
     if page_offset and page_offset >= len(serialized):
-        raise ToolError(
+        raise Refusal(
             f"page_offset {page_offset} is past the end of page {page}, which has "
             f"{len(serialized)} rows. Use a page_offset below {len(serialized)}, "
             f"or omit it."

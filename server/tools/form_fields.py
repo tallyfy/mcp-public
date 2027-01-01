@@ -6,7 +6,6 @@ Tools for managing form fields in templates
 import re
 from typing import Annotated, Final, List, Literal, Optional, Union
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -21,7 +20,12 @@ from utils.authoring_payloads import (
     StepFormFieldUpdateData,
     documented_payload,
 )
-from utils.fastmcp_errors import handle_tallyfy_errors, is_answered_not_found
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    handle_tallyfy_errors,
+    is_answered_not_found,
+)
 from utils.fastmcp_types import (
     FieldId,
     FieldIdList,
@@ -155,7 +159,7 @@ def _reject_unknown_field_data_keys(field_data, tool_name):
     ]
     if renames:
         message += " Did you mean " + "; ".join(renames) + "?"
-    raise ToolError(message)
+    raise Refusal(message)
 
 
 def _normalize_option_dicts(options):
@@ -392,7 +396,7 @@ def _take_kickoff_position(field_data):
             magnitude = int(digits) if len(digits) <= _POSITION_DIGITS else 10 ** _POSITION_DIGITS
             position = -magnitude if sign == "-" else magnitude
     if position is None:
-        raise ToolError(
+        raise Refusal(
             f"field_data 'position' must be a whole number, the 1-based place in the "
             f"kick-off form (the numbering reorder_kickoff_fields uses). Got {_shown_short(raw)}. "
             f"Nothing was sent."
@@ -427,7 +431,7 @@ def _take_kickoff_field_id(field_data, field_id):
     sent = field_data.pop("id")
     if _names_no_field(sent) or _same_field_id(sent, field_id):
         return True
-    raise ToolError(
+    raise Refusal(
         f"field_data 'id' {_shown_short(sent)} is not field_id '{field_id}'. update_kickoff_field edits "
         f"the field that field_id names, and an id in field_data cannot change which field "
         f"that is. Nothing was sent. Leave 'id' out of field_data, or call "
@@ -559,7 +563,7 @@ CORRECT usage:
         # "email" back just because the API tolerates it.
         allowed_field_types = ALLOWED_FIELD_TYPES
         if ft and ft not in allowed_field_types:
-            raise ToolError(
+            raise Refusal(
                 f"Invalid field_type '{ft}'. Allowed values: {', '.join(sorted(allowed_field_types))}"
             )
 
@@ -569,27 +573,27 @@ CORRECT usage:
         # locally instead. Presence check, NOT truthiness, so an explicit `required=False`
         # is honored rather than re-triggering the default.
         if "required" not in field_data:
-            raise ToolError(
+            raise Refusal(
                 "field_data must include 'required' (bool): whether the field is "
                 "mandatory. Pass required=False for an optional field; there is no default."
             )
 
         # Validate conditional required fields
         if ft == "table" and not field_data.get("columns"):
-            raise ToolError("field_type 'table' requires a 'columns' list in field_data")
+            raise Refusal("field_type 'table' requires a 'columns' list in field_data")
         if ft in ("dropdown", "radio", "multiselect"):
             options = field_data.get("options")
             if not options:
-                raise ToolError(f"field_type '{ft}' requires an 'options' list in field_data")
+                raise Refusal(f"field_type '{ft}' requires an 'options' list in field_data")
             for opt in options:
                 if isinstance(opt, dict) and "text" not in opt and "label" not in opt:
-                    raise ToolError(
+                    raise Refusal(
                         f"Each option for field_type '{ft}' must have a 'text' (or 'label') field"
                     )
             # api-v2 (CaptureRequestValidator.php:73-74) rejects a radio field with
             # fewer than 2 options. Fail locally rather than as a remote 422.
             if ft == "radio" and len(options) < 2:
-                raise ToolError("field_type 'radio' requires at least 2 options")
+                raise Refusal("field_type 'radio' requires at least 2 options")
 
         # Normalize option/column dicts to the shapes api-v2 requires (#627): rename the
         # `label` alias to `text` and fill sequential ids. Shared helpers keep this identical
@@ -682,7 +686,7 @@ CORRECT usage:
             # accepts on a capture, so the one worked example this error offered steered
             # the model straight into the silent drop of #623. Name `guidance`, which is
             # the key that actually carries help text.
-            raise ToolError(
+            raise Refusal(
                 "field_data must include at least one property to update, for example "
                 "'label', 'required', or 'guidance' (the help text shown under a field)."
             )
@@ -713,7 +717,7 @@ CORRECT usage:
             ft_val = field_data["field_type"]
             allowed_field_types = ALLOWED_FIELD_TYPES
             if ft_val not in allowed_field_types:
-                raise ToolError(
+                raise Refusal(
                     f"Invalid field_type '{ft_val}'. Allowed values: {', '.join(sorted(allowed_field_types))}"
                 )
 
@@ -774,7 +778,7 @@ CORRECT usage:
                         current = next((f for f in prerun if f.id == field_id), None)
 
                 if current is None:
-                    raise ToolError(
+                    raise Refusal(
                         f"Cannot auto-fill required fields ({', '.join(sorted(missing_keys))}). "
                         f"Failed to fetch current field data for field '{field_id}' on step '{step_id}'. "
                         f"Please include 'label', 'field_type', and 'required' explicitly in field_data."
@@ -790,7 +794,7 @@ CORRECT usage:
                 def _stored(key):
                     value = getattr(current, key, None)
                     if value is None:
-                        raise ToolError(
+                        raise Fault(
                             f"Field '{field_id}' came back without its current "
                             f"'{key}', so it cannot be filled in for you. Nothing was "
                             f"sent. Pass '{key}' explicitly in field_data."
@@ -833,16 +837,16 @@ CORRECT usage:
             # TypeError and routes it through the presence check (Bugbot @401).
             type_changed = _caller_set_field_type and ft_final != stored_field_type
             if (type_changed or _caller_set_columns) and ft_final == "table" and not field_data.get("columns"):
-                raise ToolError("field_type 'table' requires a 'columns' list in field_data")
+                raise Refusal("field_type 'table' requires a 'columns' list in field_data")
             if (type_changed or _caller_set_options) and ft_final in ("dropdown", "radio", "multiselect"):
                 opts = field_data.get("options") or []
                 if not opts:
-                    raise ToolError(f"field_type '{ft_final}' requires an 'options' list in field_data")
+                    raise Refusal(f"field_type '{ft_final}' requires an 'options' list in field_data")
                 if ft_final == "radio" and len(opts) < 2:
-                    raise ToolError("field_type 'radio' requires at least 2 options")
+                    raise Refusal("field_type 'radio' requires at least 2 options")
                 for opt in opts:
                     if isinstance(opt, dict) and "text" not in opt and "label" not in opt:
-                        raise ToolError(
+                        raise Refusal(
                             f"Each option for field_type '{ft_final}' must have a 'text' (or 'label') field"
                         )
 
@@ -909,13 +913,13 @@ CORRECT usage:
         # is told rather than having one of them dropped in silence.
         to_step = to_step or None
         if target == _MOVE_TARGET_KICKOFF and to_step:
-            raise ToolError(
+            raise Refusal(
                 "move_form_field: 'to_step' and target='kickoff' were both given, so it is "
                 "not clear where the field should go. Leave out 'to_step' to move it onto the "
                 "kick-off form, or leave out target to move it to that step. Nothing was moved."
             )
         if target != _MOVE_TARGET_KICKOFF and not to_step:
-            raise ToolError(
+            raise Refusal(
                 "move_form_field: 'to_step' is required to move a field to a step. To move it "
                 "onto the kick-off form instead, pass target='kickoff'. Nothing was moved."
             )
@@ -1182,7 +1186,7 @@ REQUIRED: 'template_id' and 'step_id'.
                     break
 
             if not target_step:
-                raise ToolError(f"Step {step_id} not found in template {template_id}")
+                raise Refusal(f"Step {step_id} not found in template {template_id}")
 
             existing_fields = [
                 serialize_dataclass(c)
@@ -1285,7 +1289,7 @@ REQUIRED: 'template_id' and 'step_id'.
             template.prerun, f"the kick-off fields of template {template_id}"
         )
         if not template.title:
-            raise ToolError(
+            raise Fault(
                 f"Template {template_id} did not return its title, which every "
                 f"template write must carry. Nothing was sent."
             )
@@ -1313,7 +1317,7 @@ REQUIRED: 'template_id' and 'step_id'.
         for field in ("users", "groups"):
             value = getattr(template, field)
             if not isinstance(value, list):
-                raise ToolError(
+                raise Fault(
                     f"Template {template_id} did not return its current '{field}', "
                     f"so changing only the kickoff form would detach every member "
                     f"and group. Nothing was sent."
@@ -1388,16 +1392,16 @@ CORRECT usage:
             Updated template object with the new kickoff field
         """
         if not field_data.get("label"):
-            raise ToolError("field_data must include 'label'")
+            raise Refusal("field_data must include 'label'")
         if not field_data.get("field_type"):
-            raise ToolError("field_data must include 'field_type'")
+            raise Refusal("field_data must include 'field_type'")
         # `required` is mandatory on every capture write (CaptureRequestValidator.php:24).
         # The kickoff path forwards field_data verbatim into the prerun array, so an
         # omitted `required` reaches api-v2 absent and 422s. Fail locally and identically
         # to add_form_field_to_step (#630). Presence check, not truthiness, so an explicit
         # `required=False` is honored.
         if "required" not in field_data:
-            raise ToolError(
+            raise Refusal(
                 "field_data must include 'required' (bool): whether the field is "
                 "mandatory. Pass required=False for an optional field; there is no default."
             )
@@ -1420,12 +1424,12 @@ CORRECT usage:
         # but has no native-UI equivalent, so it stays blocked per issue #439.
         allowed_field_types = ALLOWED_FIELD_TYPES
         if ft not in allowed_field_types:
-            raise ToolError(f"Invalid field_type '{ft}'. Allowed values: {', '.join(sorted(allowed_field_types))}")
+            raise Refusal(f"Invalid field_type '{ft}'. Allowed values: {', '.join(sorted(allowed_field_types))}")
 
         if ft == "table" and not field_data.get("columns"):
-            raise ToolError("field_type 'table' requires a 'columns' list in field_data")
+            raise Refusal("field_type 'table' requires a 'columns' list in field_data")
         if ft in ("dropdown", "radio", "multiselect") and not field_data.get("options"):
-            raise ToolError(f"field_type '{ft}' requires an 'options' list in field_data")
+            raise Refusal(f"field_type '{ft}' requires an 'options' list in field_data")
         # Every option needs a text (or its `label` alias). This is the guard the other three
         # option-carrying paths already carry (add_form_field_to_step, update_form_field,
         # update_kickoff_field) and the one this path was missing - rule 16, swept one sibling
@@ -1435,12 +1439,12 @@ CORRECT usage:
         if ft in ("dropdown", "radio", "multiselect"):
             for opt in field_data.get("options") or []:
                 if isinstance(opt, dict) and "text" not in opt and "label" not in opt:
-                    raise ToolError(
+                    raise Refusal(
                         f"Each option for field_type '{ft}' must have a 'text' (or 'label') field"
                     )
         # api-v2 (CaptureRequestValidator.php:73-74) rejects a radio field with < 2 options.
         if ft == "radio" and len(field_data.get("options") or []) < 2:
-            raise ToolError("field_type 'radio' requires at least 2 options")
+            raise Refusal("field_type 'radio' requires at least 2 options")
 
         # Normalize option/column dicts to the shapes api-v2 requires (#627) via the shared
         # helpers, so a {label}-only or id-less option/column does not 422.
@@ -1455,7 +1459,7 @@ CORRECT usage:
                     (f for f in existing if f.get("id") and _same_field_id(f["id"], sent_id)), None
                 )
                 if same is not None:
-                    raise ToolError(
+                    raise Refusal(
                         f"field_data 'id' {_shown_short(sent_id)} is the kick-off field "
                         f"{same.get('label')!r} on this template, and add_kickoff_field only adds "
                         f"a new field. Nothing was sent. To change that field, call "
@@ -1536,7 +1540,7 @@ CORRECT usage:
         """
         had_id = isinstance(field_data, dict) and _take_kickoff_field_id(field_data, field_id)
         if not field_data:
-            raise ToolError(
+            raise Refusal(
                 "field_data must include at least one property to update"
                 + ("; its 'id' only names the field, which field_id already does" if had_id else "")
             )
@@ -1556,7 +1560,7 @@ CORRECT usage:
             ft_val = field_data["field_type"]
             allowed_field_types = ALLOWED_FIELD_TYPES
             if ft_val not in allowed_field_types:
-                raise ToolError(
+                raise Refusal(
                     f"Invalid field_type '{ft_val}'. Allowed values: {', '.join(sorted(allowed_field_types))}"
                 )
 
@@ -1575,7 +1579,7 @@ CORRECT usage:
                     break
 
             if target is None:
-                raise ToolError(
+                raise Refusal(
                     f"Kickoff field '{field_id}' not found on template '{template_id}'. "
                     f"Use get_kickoff_fields to list available fields."
                 )
@@ -1611,16 +1615,16 @@ CORRECT usage:
             # value from a TypeError and routes it through the presence check (Bugbot @401).
             type_changed = _caller_set_field_type and ft_final != stored_field_type
             if (type_changed or _caller_set_columns) and ft_final == "table" and not target.get("columns"):
-                raise ToolError("field_type 'table' requires a 'columns' list in field_data")
+                raise Refusal("field_type 'table' requires a 'columns' list in field_data")
             if (type_changed or _caller_set_options) and ft_final in ("dropdown", "radio", "multiselect"):
                 opts = target.get("options") or []
                 if not opts:
-                    raise ToolError(f"field_type '{ft_final}' requires an 'options' list in field_data")
+                    raise Refusal(f"field_type '{ft_final}' requires an 'options' list in field_data")
                 if ft_final == "radio" and len(opts) < 2:
-                    raise ToolError("field_type 'radio' requires at least 2 options")
+                    raise Refusal("field_type 'radio' requires at least 2 options")
                 for opt in opts:
                     if isinstance(opt, dict) and "text" not in opt and "label" not in opt:
-                        raise ToolError(
+                        raise Refusal(
                             f"Each option for field_type '{ft_final}' must have a 'text' (or 'label') field"
                         )
 
@@ -1792,7 +1796,7 @@ CORRECT usage:
             Updated template object with reordered kickoff fields
         """
         if not field_order:
-            raise ToolError("field_order must be a non-empty list of field IDs")
+            raise Refusal("field_order must be a non-empty list of field IDs")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -1812,7 +1816,7 @@ CORRECT usage:
                 if fid in fields_by_id:
                     reordered.append(fields_by_id.pop(fid))
                 else:
-                    raise ToolError(
+                    raise Refusal(
                         f"Field '{fid}' not found in template kickoff fields. "
                         f"Use get_kickoff_fields to list available fields."
                     )
@@ -1883,14 +1887,14 @@ CORRECT usage:
                     break
 
             if target is None:
-                raise ToolError(
+                raise Refusal(
                     f"Kickoff field '{field_id}' not found on template '{template_id}'. "
                     f"Use get_kickoff_fields to list available fields."
                 )
 
             ft = target.get("field_type", "")
             if ft not in ("dropdown", "radio", "multiselect"):
-                raise ToolError(
+                raise Refusal(
                     f"Field '{field_id}' has field_type '{ft}', options are only "
                     f"available for dropdown, radio, or multiselect fields."
                 )

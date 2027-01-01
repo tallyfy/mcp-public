@@ -10,12 +10,13 @@ it updates two last visits, at most once a minute: that of the organization, and
 that of the calling member. A read with a guest's code updates the guest's in
 place of the member's, as GET guest tasks does. Repeating a query does no harm.
 
-Four ways to read, all through a public SDK query method with its ids bound,
+Five ways to read, all through a public SDK query method with its ids bound,
 such as ``partial(sdk.query_users, org_id)``:
 
 * ``query_listing``: one page of a listing tool, in the same shape as
   ``fetch_single_page``.
 * ``list_in_one_answer``: a list without pages, read until the answer is full.
+* ``list_in_parts``: a whole list, and a cursor for the rest when the answer is full.
 * ``all_rows``: every row that a filter keeps, 100 a call.
 * ``rows_by_id`` and ``find_members``: only the rows a caller names, so a lookup
   never reads the whole list.
@@ -43,6 +44,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    Union,
 )
 
 from fastmcp.exceptions import ToolError
@@ -58,6 +60,7 @@ from tallyfy.models import (
 from tallyfy.query_engine import QUERY_LIST_VALUES_MAX, QUERY_PAGE_SIZE_MAX
 
 from constants import DEFAULT_PAGE_SIZE
+from utils.fastmcp_errors import Refusal
 from utils.pagination import shape_page
 from utils.query_engine import (
     ENGINE_ID,
@@ -105,10 +108,23 @@ def any_of(conditions: Sequence[Filter]) -> Filter:
 
 
 def cursor_refused() -> ToolError:
-    return ToolError(
+    return Refusal(
         "This cursor belongs to another list, sort or filter, or it was changed. Leave 'cursor' out to "
-        "start at the first page, then pass each meta.next_cursor on with the other arguments unchanged."
+        "start at the first page, then pass each next_cursor on with the other arguments unchanged."
     )
+
+
+def _mark_of(*listed: Any) -> str:
+    """A mark of a list, its sort and its filter, for the cursors of that list."""
+    return hashlib.sha256(json.dumps(listed, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _open_cursor(cursor: str, mark: str) -> Tuple[int, str]:
+    """The number of rows before a ``<rows>.<mark>.<api-v2's cursor>``, and api-v2's own cursor."""
+    found = re.fullmatch(rf"(\d{{1,9}})\.{mark}\.(.+)", cursor.strip())
+    if found is None:
+        raise cursor_refused()
+    return int(found[1]), found[2]
 
 
 def query_listing(
@@ -141,15 +157,11 @@ def query_listing(
     """
     if cursor and page_offset:
         # One kept from a page that was cut would leave out rows of this page.
-        raise ToolError("A cursor already holds where to go on. Leave 'page_offset' out and pass the cursor again.")
-    listed = json.dumps([whose, sort, arguments], sort_keys=True)
-    mark = hashlib.sha256(listed.encode()).hexdigest()[:12]
+        raise Refusal("A cursor already holds where to go on. Leave 'page_offset' out and pass the cursor again.")
+    mark = _mark_of(whose, sort, arguments)
     before, after, size = ((page or 1) - 1) * DEFAULT_PAGE_SIZE, None, DEFAULT_PAGE_SIZE
     if cursor:
-        found = re.fullmatch(rf"(\d{{1,9}})\.{mark}\.(.+)", cursor.strip())
-        if found is None:
-            raise cursor_refused()
-        before, after = int(found[1]), found[2]
+        before, after = _open_cursor(cursor, mark)
     number = before // DEFAULT_PAGE_SIZE + 1
 
     while True:
@@ -245,6 +257,82 @@ def list_in_one_answer(
     return build(_largest_prefix_that_fits(len(rows), build))
 
 
+def _cursor_behind(query: Callable[..., Any], count: int, **arguments: Any) -> Optional[str]:
+    """api-v2's cursor behind the first ``count`` rows, read as ids alone. None when no row follows."""
+    after: Optional[str] = None
+    for start in range(0, count, QUERY_PAGE_SIZE_MAX):
+        size = min(QUERY_PAGE_SIZE_MAX, count - start)
+        _ids, _total, after = read_page(query, page=1, per_page=size, after=after, **{**arguments, "columns": []})
+        if after is None:
+            return None
+    return after
+
+
+def list_in_parts(
+    query: Callable[..., Any],
+    *,
+    row: Callable[[Any], Row],
+    label: str,
+    page: int,
+    per_page: int,
+    cursor: Optional[str],
+    **arguments: Any,
+) -> Union[List[Row], Dict[str, Any]]:
+    """A list as it is, or ``data``, ``_truncated`` and ``next_cursor`` when it goes on.
+
+    Page 1 is the whole list, read 100 rows a call until the answer is full. A later page is
+    its ``per_page`` rows. ``cursor`` is the ``next_cursor`` of the answer before and takes the
+    place of ``page``: the next ``per_page`` rows are one call, however far down they are.
+    """
+    def rows_of(found: List[Any]) -> List[Row]:
+        return serialize_dataclass([row(r) for r in found])
+
+    def answer(shown: List[Row], total: Optional[int], following: Optional[str]) -> Union[List[Row], Dict[str, Any]]:
+        if following is None:
+            return shown
+        last = before + len(shown)
+        return {
+            "data": shown,
+            "_truncated": (
+                f"Showing {label} {before + 1} to {last}{'' if total is None else f' of {total}'}. The rest are "
+                "NOT in this response. Call again with cursor set to 'next_cursor' and the other arguments "
+                "unchanged for the next ones."
+            ),
+            "next_cursor": f"{last}.{mark}.{following}",
+        }
+
+    mark = _mark_of(label, arguments)
+    before, after = _open_cursor(cursor, mark) if cursor else (0, None)
+    if page > 1 and not cursor:
+        found, _total, _next = read_page(query, page=page, per_page=per_page, **arguments)
+        if _encoded_len(rows_of(found)) <= MAX_RESULT_BYTES:
+            return rows_of(found)
+        before = (page - 1) * per_page
+        after = _cursor_behind(query, before, **arguments)
+        if after is None:
+            return []
+
+    last_call = after is not None
+    size = per_page if last_call else QUERY_PAGE_SIZE_MAX
+    rows: List[Row] = []
+    while True:
+        found, total, following = read_page(query, page=1, per_page=size, after=after, **arguments)
+        longer = rows + rows_of(found)
+        if len(longer) == 1 or _encoded_len(answer(longer, total, following)) <= MAX_RESULT_BYTES:
+            if last_call or following is None:
+                return answer(longer, total, following)
+            rows, after = longer, following
+            continue
+        # Too long. api-v2 gives a cursor only behind the last row of a call, so this call is made
+        # again for just the rows that fit. No row is then left out between two answers.
+        fitting = _largest_prefix_that_fits(
+            len(longer), lambda n: answer(longer[:n], total, following or after or "")
+        )
+        last_call, size = True, fitting - len(rows)
+        if size < 1:
+            return answer(rows, total, after)
+
+
 def rows_by_id(
     query: Callable[..., Any],
     ids: Iterable[str],
@@ -317,7 +405,7 @@ def ambiguous_name(name: str, members: Sequence[UserQueryRow], what_next: str) -
     listed = ", ".join(
         f"{m.name} <{m.email}> (id={m.id}{', disabled' if m.status == 'disabled' else ''})" for m in members
     )
-    return ToolError(f"Name '{name}' is ambiguous, {len(members)} users match: {listed}. {what_next}")
+    return Refusal(f"Name '{name}' is ambiguous, {len(members)} users match: {listed}. {what_next}")
 
 
 def one_member(

@@ -507,11 +507,12 @@ def _summary(
     )
 
     if not findings and (extra or less):
-        base = (
-            f"The test found nothing in {title} at the severity asked for. {less}"
-            if less
-            else f"{title} has nothing serious wrong with it. "
-        )
+        if less:
+            base = f"The test found nothing in {title} at the severity asked for. {less}"
+        elif coverage["exhaustive"]:
+            base = f"{title} has nothing serious wrong with it. "
+        else:
+            base = f"{title} was tested in part, and nothing serious was found there. "
         if extra:
             base += f"One thing worth knowing: {extra} "
         if not coverage["exhaustive"]:

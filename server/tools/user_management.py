@@ -7,14 +7,13 @@ import logging
 from functools import partial
 from typing import Any, Dict, List, Optional
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
 from utils.confirmations import FIRST_CALL, preview_first
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import (
     ConfirmationId,
     GenericDict,
@@ -47,7 +46,7 @@ def _who(sdk, org_id: str, user_id: int) -> tuple[str, str]:
     """A member as a preview names them, name and address, and the role they hold now."""
     rows = members_by_id(sdk, org_id, [user_id], columns=["name", "email", "role"])
     if not rows:
-        raise ToolError(
+        raise Refusal(
             f"Nothing was changed: {user_id} is not a member of this organization. "
             f"Member ids come from get_organization_users."
         )
@@ -543,7 +542,7 @@ Use get_guest(email=...) to read a guest's current profile.""",
             Updated guest object
         """
         if associated_members is None:
-            raise ToolError(
+            raise Refusal(
                 "associated_members is required. It is the only field this endpoint "
                 "can change. Pass a list of numeric member user IDs, or [] to clear. "
                 "A guest's first_name / last_name / phone / company_name cannot be "

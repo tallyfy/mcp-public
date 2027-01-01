@@ -41,7 +41,7 @@ than the API's "Invalid dropdown choice selected."
 
 from typing import Any, Dict, List, Optional
 
-from fastmcp.exceptions import ToolError
+from utils.fastmcp_errors import Refusal
 
 # Types whose value shape depends on the field's declared options.
 CHOICE_FIELD_TYPES = frozenset({"dropdown", "radio", "multiselect"})
@@ -86,7 +86,7 @@ def option_pairs(options: Any) -> List[Dict[str, Any]]:
 
 def _ambiguous(value: Any, first: Dict[str, Any], second: Dict[str, Any],
                reason: str, label: str) -> None:
-    raise ToolError(
+    raise Refusal(
         f'Value {value!r} is ambiguous on field "{label}": it {reason} '
         f'(id {first["id"]}={first["text"]!r} and id {second["id"]}={second["text"]!r}). '
         f'Pass the full {{"id": N, "text": "..."}} object to say which one you mean.'
@@ -205,7 +205,7 @@ def _match_option_object(value: Dict[str, Any], pairs: List[Dict[str, Any]],
             # api-v2 rejects a contradictory pair outright, and the caller most
             # likely holds a stale option list. Resolving it silently would pick
             # a side and store the wrong option, so say so instead.
-            raise ToolError(
+            raise Refusal(
                 f'Contradictory option on field "{label}": id {raw_id} is '
                 f'{by_id["text"]!r}, but the text given was {value[text_key]!r}. '
                 f"Re-read the field's options and send one option's own id and text."
@@ -220,7 +220,7 @@ def _match_option_object(value: Dict[str, Any], pairs: List[Dict[str, Any]],
 
 def _reject(value: Any, pairs: List[Dict[str, Any]], field_type: str, label: str) -> None:
     choices = ", ".join(f'{p["id"]}={p["text"]}' for p in pairs) or "(none defined)"
-    raise ToolError(
+    raise Refusal(
         f'Value {value!r} does not match any option on {field_type} field "{label}". '
         f"Valid options: {choices}. "
         f"Pass either the option id or its exact text."
@@ -289,13 +289,13 @@ def _reject_unusable_file_value(value: Any, label: str) -> None:
         "Each entry needs at least one of id, full_url or url. Nothing was sent."
     )
     if not isinstance(value, list):
-        raise ToolError(
+        raise Refusal(
             f'file field "{label}" must be {shape} Got '
             f"{type(value).__name__} {value!r}."
         )
     bad = [item for item in value if not isinstance(item, dict)]
     if bad:
-        raise ToolError(
+        raise Refusal(
             f'file field "{label}" must be {shape} These entries are not '
             f"objects: {bad!r}."
         )
@@ -338,7 +338,7 @@ def coerce_field_value(
         # A one-element list is the classic multiselect/dropdown mix-up.
         if isinstance(value, list):
             if len(value) != 1:
-                raise ToolError(
+                raise Refusal(
                     f'dropdown field "{label}" takes a single option, not a list of '
                     f"{len(value)}. Use multiselect for multiple choices."
                 )
@@ -351,7 +351,7 @@ def coerce_field_value(
     if field_type == "radio":
         if isinstance(value, list):
             if len(value) != 1:
-                raise ToolError(
+                raise Refusal(
                     f'radio field "{label}" takes a single option, not a list of '
                     f"{len(value)}."
                 )

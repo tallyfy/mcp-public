@@ -51,7 +51,13 @@ from utils.auth_context import (
     get_authenticated_credentials,
     get_verified_org_claim,
 )
-from utils.fastmcp_errors import handle_tallyfy_errors, is_credential_401
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    _extract_api_message,
+    handle_tallyfy_errors,
+    is_credential_401,
+)
 from utils.sdk_client import TallyfySDK
 
 logger = logging.getLogger(__name__)
@@ -161,13 +167,13 @@ def _authenticated_caller() -> Tuple[str, str]:
         # as it is. Nothing else in that call raises a ToolError.
         raise
     except TallyfyError as exc:
-        raise ToolError(
+        raise Fault(
             f"Org memory could not identify which organization you are "
-            f"working in ({exc}). Ask the user to reconnect or to say which "
+            f"working in ({_extract_api_message(exc)}). Ask the user to reconnect or to say which "
             "organization they mean, and continue without memory meanwhile."
         )
     except Exception as exc:
-        raise ToolError(
+        raise Fault(
             f"Org memory could not read your authenticated session "
             f"({type(exc).__name__}). Continue without memory and say it was "
             "unavailable if it matters."
@@ -285,7 +291,7 @@ def _require_membership(api_key: str, org_id: str) -> None:
                     exhausted = True
                     break
     except _UnexpectedShape:
-        raise ToolError(
+        raise Fault(
             _MEMBERSHIP_UNAVAILABLE.format(
                 reason="your organization list came back in an unexpected shape"
             )
@@ -293,17 +299,17 @@ def _require_membership(api_key: str, org_id: str) -> None:
     except Exception as exc:
         if _is_a_refused_login(exc):
             _answer_a_refused_login(exc)
-        raise ToolError(
+        raise Fault(
             _MEMBERSHIP_UNAVAILABLE.format(reason=type(exc).__name__)
         )
 
     if not exhausted:
-        raise ToolError(
+        raise Fault(
             _MEMBERSHIP_UNAVAILABLE.format(
                 reason="your organization list is longer than this check reads"
             )
         )
-    raise ToolError(
+    raise Refusal(
         "Org memory is scoped to organizations you are a member of, and "
         "this request names one you are not in. Nothing was read or "
         "written. Ask the user which of their organizations they mean."
@@ -330,16 +336,16 @@ def _require_administrator(api_key: str, org_id: str) -> str:
     except Exception as exc:
         if _is_a_refused_login(exc):
             _answer_a_refused_login(exc)
-        raise ToolError(_ROLE_UNAVAILABLE.format(reason=type(exc).__name__))
+        raise Fault(_ROLE_UNAVAILABLE.format(reason=type(exc).__name__))
 
     user_id = getattr(member, "id", None)
     role = getattr(member, "role", None)
     if not user_id or not role:
-        raise ToolError(
+        raise Fault(
             _ROLE_UNAVAILABLE.format(reason="your member record came back without a role")
         )
     if role != "admin":
-        raise ToolError(
+        raise Refusal(
             "Only an administrator of this organization can save org memory, and "
             f"your role in it is '{role}'. Nothing was saved. Reading still works "
             "with get_org_context, and an administrator can save this for you."
@@ -387,12 +393,12 @@ An administrator keeps it current with update_org_context. If the user asks what
             document. An honest empty-state message when there is none.
         """
         if not org_context_store.is_configured():
-            raise ToolError(_UNCONFIGURED_MESSAGE)
+            raise Fault(_UNCONFIGURED_MESSAGE)
         _, org_id = _authenticated_caller()
         try:
             saved = org_context_store.read_context(org_id)
         except org_context_store.OrgContextStoreError as exc:
-            raise ToolError(
+            raise Fault(
                 f"Org memory could not be read right now ({exc}). Continue "
                 "without it and say memory was unavailable if it matters."
             )
@@ -448,7 +454,7 @@ LIMIT: 16 KB. Over the limit, curate: drop stale facts rather than splitting the
             A short confirmation carrying the stored byte size.
         """
         if not org_context_store.is_configured():
-            raise ToolError(_UNCONFIGURED_MESSAGE)
+            raise Fault(_UNCONFIGURED_MESSAGE)
         content = _LINES_ABOVE.sub("", content)
         try:
             encoded = content.encode("utf-8")
@@ -456,13 +462,13 @@ LIMIT: 16 KB. Over the limit, curate: drop stale facts rather than splitting the
             # A lone surrogate is legal JSON, so this is caller-controlled
             # input reaching an encode. Unhandled it becomes FastMCP's generic
             # "error calling tool", which the model cannot act on.
-            raise ToolError(
+            raise Refusal(
                 "Org memory could not store this document because it contains "
                 "characters that are not valid text. Remove any unusual "
                 "symbols and save again. Nothing was changed."
             )
         if len(encoded) > MAX_CONTEXT_BYTES:
-            raise ToolError(
+            raise Refusal(
                 f"Org memory is limited to {MAX_CONTEXT_BYTES} bytes and this "
                 f"document is {len(encoded)}. Curate it: keep durable facts, "
                 "drop stale or conversational detail, then save again. "
@@ -470,7 +476,7 @@ LIMIT: 16 KB. Over the limit, curate: drop stale facts rather than splitting the
             )
         for label, pattern in _CREDENTIAL_PATTERNS:
             if pattern.search(content):
-                raise ToolError(
+                raise Refusal(
                     "Org memory must never hold credentials, and this "
                     f"document contains what looks like {label}. Remove it "
                     "and save again. Nothing was changed."
@@ -480,7 +486,7 @@ LIMIT: 16 KB. Over the limit, curate: drop stale facts rather than splitting the
         try:
             org_context_store.write_context(org_id, content, saved_by=saver)
         except org_context_store.OrgContextStoreError as exc:
-            raise ToolError(
+            raise Fault(
                 f"Org memory could not be saved ({exc}). The previous "
                 "document is unchanged; try again later."
             )

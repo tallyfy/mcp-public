@@ -23,7 +23,7 @@ These helpers are only for the run-launch value payload.
 
 from typing import Any, Dict, Optional, Union
 
-from fastmcp.exceptions import ToolError
+from utils.fastmcp_errors import Refusal
 
 
 def _merge_legacy_list(value: list, param: str) -> Dict[str, Any]:
@@ -31,7 +31,7 @@ def _merge_legacy_list(value: list, param: str) -> Dict[str, Any]:
     merged: Dict[str, Any] = {}
     for index, entry in enumerate(value):
         if not isinstance(entry, dict):
-            raise ToolError(
+            raise Refusal(
                 f"{param} must be an object keyed by "
                 f"{'kickoff field timeline_id' if param == 'prerun' else 'org role ID'}, "
                 f'for example {param}={{"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6": "value"}}. '
@@ -65,7 +65,7 @@ def normalize_keyed_payload(
             return {}
         return _merge_legacy_list(value, param)
 
-    raise ToolError(
+    raise Refusal(
         f"{param} must be an object keyed by "
         f"{'kickoff field timeline_id' if param == 'prerun' else 'org role ID'}, "
         f'for example {param}={{"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6": "value"}}. '

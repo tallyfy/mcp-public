@@ -96,7 +96,6 @@ import os
 from typing import Annotated, Any, Dict, Literal, Optional
 
 import httpx
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -109,7 +108,7 @@ from utils.auth_context import (
     get_user_id_from_token,
 )
 from utils.confirmations import names_access, preview_first
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import Fault, Refusal, handle_tallyfy_errors
 from utils.fastmcp_types import ConfirmationId
 from utils.tallyfy_endpoint_allowlist import check as allowlist_check, resolve_path
 from utils.tallyfy_spec_cache import SPEC_CACHE
@@ -405,7 +404,7 @@ async def _execute(
             "(MCP_ENABLE_API_FALLBACK is not 'true'); refused before any request "
             "was made", tool_name
         )
-        raise ToolError(
+        raise Refusal(
             f"{tool_name} is not enabled on this Tallyfy deployment. Nothing was "
             "sent to Tallyfy and nothing changed. Direct API access is a "
             "server-side setting and it is switched off here, so a retry cannot "
@@ -433,7 +432,7 @@ async def _execute(
     try:
         resolved_path = resolve_path(_substitute_path_params(path, org_id))
     except ValueError as exc:
-        raise ToolError(
+        raise Refusal(
             f"The path {path} cannot be resolved: it goes above the root, or a "
             "part of it holds a backslash, an encoded slash, a dot encoded twice "
             "or bytes that are not text. Nothing was sent to Tallyfy. "
@@ -446,12 +445,12 @@ async def _execute(
     if not SPEC_CACHE.is_loaded():
         await SPEC_CACHE.refresh_once()
     if not SPEC_CACHE.is_loaded():
-        raise ToolError(
+        raise Fault(
             "Tallyfy OpenAPI spec cache is not yet loaded. Retry in a moment."
         )
     endpoint = SPEC_CACHE.get_endpoint(method_u, resolved_path)
     if endpoint is None:
-        raise ToolError(
+        raise Refusal(
             f"No {method_u} {resolved_path} in Tallyfy OpenAPI spec. "
             f"Paths are case-sensitive and include base path '/'. "
             f"Confirm the endpoint exists at {TALLYFY_API_DOCS_URL}"
@@ -493,11 +492,11 @@ async def _execute(
     gate = allowlist_check(method_u, resolved_path, mcp_scopes=get_mcp_scopes())
     if not gate.allowed:
         if gate.reason == "blocked":
-            raise ToolError(
+            raise Refusal(
                 f"Path {resolved_path} is in the block-list "
                 "(/support, /auth, /oauth, /metrics, /health, /ready, /debug)"
             )
-        raise ToolError(
+        raise Refusal(
             f"Access denied: {gate.reason}. Required scope: {gate.required_scope}"
         )
 
@@ -536,7 +535,7 @@ async def _execute(
             )
     except httpx.RequestError as e:
         logger.warning("%s network error: %s", tool_name, e)
-        raise ToolError(f"Network error calling Tallyfy API: {e}") from e
+        raise Fault(f"Network error calling Tallyfy API: {e}") from e
 
     if gate.is_destructive:
         _audit(

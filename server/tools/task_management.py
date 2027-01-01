@@ -7,7 +7,6 @@ import logging
 from functools import partial
 from typing import Any, Dict, List, Optional, Union
 
-from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 
 # Every task answer in this module is a `tallyfy.models.Task` from a public SDK
@@ -35,6 +34,8 @@ from utils.date_utils import (
 )
 from utils.fastmcp_errors import (
     CREATED_BUT_UNREAD_ERROR_TYPES,
+    Fault,
+    Refusal,
     handle_tallyfy_errors,
     name_lookup_miss_class,
     tag_error_class,
@@ -163,7 +164,7 @@ def _normalize_task_status_filter(status: Optional[str]) -> Optional[str]:
         if not part:
             continue
         if part in _TASK_STATUS_INVERTED:
-            raise ToolError(
+            raise Refusal(
                 "status='auto-skipped' cannot be used as a filter: Tallyfy's API "
                 "currently returns every task EXCEPT the auto-skipped ones for it. "
                 "Use status='all' and read each task's `status` field instead."
@@ -171,7 +172,7 @@ def _normalize_task_status_filter(status: Optional[str]) -> Optional[str]:
         code = _TASK_STATUS_ALIASES.get(part, part)
         if code not in _TASK_STATUS_FILTERS:
             valid = ", ".join(sorted(_TASK_STATUS_FILTERS))
-            raise ToolError(
+            raise Refusal(
                 f"status={raw.strip()!r} is not a task filter Tallyfy's API "
                 f"understands, and it would silently return every task. "
                 f"Use one of: {valid} (comma-separate to combine)."
@@ -182,7 +183,7 @@ def _normalize_task_status_filter(status: Optional[str]) -> Optional[str]:
     if not codes:
         return None
     if "all" in codes and len(codes) > 1:
-        raise ToolError(
+        raise Refusal(
             "status='all' cannot be combined with another value: the API drops "
             "'all' and filters on the rest. Send 'all' alone, or only the others."
         )
@@ -200,7 +201,7 @@ def _refuse_status_on_update(status: Optional[str], complete_tool: str, reopen_t
     """
     if status is None or not status.strip():
         return
-    raise ToolError(
+    raise Refusal(
         f"status cannot be changed by updating a task: Tallyfy ignores it here "
         f"and would report success. To complete the task call {complete_tool}; "
         f"to reopen it call {reopen_tool}. Nothing was updated."
@@ -233,19 +234,19 @@ def _validate_task_form_fields(form_fields: Any) -> None:
     if form_fields is None:
         return
     if not isinstance(form_fields, list):
-        raise ToolError("form_fields must be a list of field definition objects.")
+        raise Refusal("form_fields must be a list of field definition objects.")
 
     for index, field in enumerate(form_fields):
         if not isinstance(field, dict):
-            raise ToolError(
+            raise Refusal(
                 f"form_fields[{index}] must be an object, got {type(field).__name__}."
             )
         if not field.get("label"):
-            raise ToolError(f"form_fields[{index}] must include a non-empty 'label'.")
+            raise Refusal(f"form_fields[{index}] must include a non-empty 'label'.")
 
         field_type = field.get("field_type")
         if not field_type:
-            raise ToolError(
+            raise Refusal(
                 f"form_fields[{index}] must include 'field_type' "
                 "(text, textarea, dropdown, radio, multiselect, date, file, table, ...)."
             )
@@ -260,13 +261,13 @@ def _validate_task_form_fields(form_fields: Any) -> None:
             field_type = FIELD_TYPE_ALIASES[field_type]
             field["field_type"] = field_type
         if field_type not in ALLOWED_FIELD_TYPES:
-            raise ToolError(
+            raise Refusal(
                 f"form_fields[{index}] has invalid field_type '{field_type}'. "
                 f"Allowed values: {', '.join(sorted(ALLOWED_FIELD_TYPES))}"
             )
 
         if field_type == "table" and not field.get("columns"):
-            raise ToolError(
+            raise Refusal(
                 f"form_fields[{index}] has field_type 'table', which requires a "
                 "'columns' list. Without columns the table has nothing to fill in."
             )
@@ -276,7 +277,7 @@ def _validate_task_form_fields(form_fields: Any) -> None:
         # absence, and the SDK's form-field paths silently defaulted it to True
         # before #614, so never guess it.
         if "required" not in field:
-            raise ToolError(
+            raise Refusal(
                 f"form_fields[{index}] must include 'required' (bool): whether the "
                 "field is mandatory. Pass required=False for an optional field; "
                 "there is no default."
@@ -285,7 +286,7 @@ def _validate_task_form_fields(form_fields: Any) -> None:
         if field_type in _CHOICE_FIELD_TYPES:
             options = field.get("options") or []
             if not options:
-                raise ToolError(
+                raise Refusal(
                     f"form_fields[{index}] has field_type '{field_type}', which "
                     "requires a non-empty 'options' list. api-v2 does not enforce "
                     "this on task form fields, so without options the field is "
@@ -293,12 +294,12 @@ def _validate_task_form_fields(form_fields: Any) -> None:
                 )
             for option in options:
                 if isinstance(option, dict) and "text" not in option and "label" not in option:
-                    raise ToolError(
+                    raise Refusal(
                         f"Each option for form_fields[{index}] (field_type "
                         f"'{field_type}') must have a 'text' (or 'label') field."
                     )
             if field_type == "radio" and len(options) < 2:
-                raise ToolError(
+                raise Refusal(
                     f"form_fields[{index}] has field_type 'radio', which requires "
                     "at least 2 options."
                 )
@@ -386,14 +387,14 @@ def _resolve_forwarded_is_approved(
         # 'task'). Unknown could be expiring, where False is the silent
         # ACKNOWLEDGED-to-EXPIRED flip below, so it is refused, not forwarded
         # (#1545). True is safe either way: api-v2 reads it as acknowledged.
-        raise ToolError(
+        raise Fault(
             "is_approved=False was not sent: the task came back without its "
             "task_type, so this tool cannot tell an approval task (where False "
             "rejects it) from an expiring one (where False would mark it EXPIRED). "
             "Nothing was changed. Read the task with get_task and try again."
         )
     if is_approved is False and task_type in ("expiring", "expiring_email"):
-        raise ToolError(
+        raise Refusal(
             "is_approved=False cannot be used on an expiring task: "
             "completing an expiring task records it as ACKNOWLEDGED, and "
             "api-v2 would instead mark it EXPIRED (silent data loss). There "
@@ -625,7 +626,7 @@ def _completed_owner_buckets(sdk, org_id: str, run_id: Optional[str], task_id: s
     task = _read_task(sdk, org_id, run_id, task_id)
     current_owners = getattr(task, "owners", None) if task is not None else None
     if current_owners is None:
-        raise ToolError(
+        raise Fault(
             f"Task {task_id} did not return its current owners, so updating "
             f"only part of 'owners' would detach every assignee in the "
             f"buckets you left out ({', '.join(missing)}). Nothing was sent."
@@ -635,7 +636,7 @@ def _completed_owner_buckets(sdk, org_id: str, run_id: Optional[str], task_id: s
     for bucket in missing:
         value = getattr(current_owners, bucket, None)
         if not isinstance(value, list):
-            raise ToolError(
+            raise Fault(
                 f"Task {task_id} did not return its current '{bucket}', so "
                 f"updating 'owners' without it would detach everything in "
                 f"that bucket. Nothing was sent."
@@ -656,7 +657,7 @@ def _current_owner_buckets(task: Any, task_id: str) -> Dict[str, Any]:
     for bucket in _OWNER_BUCKETS:
         value = getattr(current_owners, bucket, None) if current_owners is not None else None
         if not isinstance(value, list):
-            raise ToolError(
+            raise Fault(
                 f"Task {task_id} did not return its current '{bucket}', so this "
                 f"change would detach everything in that bucket. Nothing was sent. "
                 f"Pass 'owners' with all three of users, guests and groups to set "
@@ -754,7 +755,7 @@ def _search_process_by_name(sdk, org_id: str, process_name: str) -> str:
         if error_class is None:
             raise
         raise tag_error_class(
-            ToolError(
+            Refusal(
                 f"{e} Use get_organization_runs to browse processes or provide the run_id directly."
             ),
             error_class,
@@ -846,11 +847,19 @@ def resolve_user_ids(
         if member.name.lower() != wanted:
             if first_names is None:
                 first_names = _first_names(api_key, org_id)
-            if first_names.get(member_id(member.id)) != wanted:
+            first_name = first_names.get(member_id(member.id))
+            if first_name is None:
+                # Not the caller's mistake. Sentry gets this text, so it names nobody (#729).
+                raise Fault(
+                    f"The search found the member with id {member.id}, but the organization's member list lacks "
+                    "that member. The first name could not be checked, so nothing was done. "
+                    "Pass user_email or user_id directly."
+                )
+            if first_name != wanted:
                 if len(named) > 1:
                     # The disabled member passed over may be the one with this first name.
                     raise ambiguous_name(name, named, what_next)
-                raise ToolError(
+                raise Refusal(
                     f"No organization member has the full name or first name '{name}', so nothing was done. "
                     f"One member's name begins with it: {member.name} <{member.email}> (id={member.id}). "
                     f"Ask the person if that is who they mean, then pass the full name or the email."
@@ -859,7 +868,7 @@ def resolve_user_ids(
 
     if unresolved:
         rendered = ", ".join(repr(v) for v in unresolved)
-        raise ToolError(
+        raise Refusal(
             f"No organization member matches {rendered}. Nothing was "
             f"assigned. An EMAIL that matches no member usually belongs to a "
             f"GUEST, who is never in the member list: pass it in "
@@ -937,7 +946,7 @@ def find_guests(api_key: str, org_id: str, guest_emails: List[str]) -> List[Gues
 
     if unresolved:
         rendered = ", ".join(repr(v) for v in unresolved)
-        raise ToolError(
+        raise Refusal(
             f"No guest of this organization matches {rendered}. Use "
             f"get_organization_guests() to browse guests, or "
             f"get_organization_users() if the address belongs to a member."
@@ -996,7 +1005,7 @@ def _deadline_for_api(deadline: str, effective_timezone: Optional[str]) -> str:
     try:
         return local_deadline_to_utc(deadline, effective_timezone)
     except DeadlineFormatError as e:
-        raise ToolError(
+        raise Refusal(
             f"Could not use the deadline: {e}. Send an exact local date and time "
             f"as 'YYYY-MM-DD HH:MM', e.g. '2026-10-02 17:00'. Now it is "
             f"{now_local_string(effective_timezone)}."
@@ -1217,7 +1226,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
             Dict with 'data' (list of tasks) and 'meta' (pagination info).
         """
         if user_id is None and not user_name and not user_email:
-            raise ToolError(
+            raise Refusal(
                 "At least one of 'user_id' (numeric), 'user_name', or 'user_email' must be provided."
             )
         status = _normalize_task_status_filter(status) or "all"
@@ -1309,7 +1318,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         resolved_process_id = process_id or run_id
 
         if not resolved_process_id and not process_name:
-            raise ToolError("Either process_id (or run_id) or process_name must be provided")
+            raise Refusal("Either process_id (or run_id) or process_name must be provided")
 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             if process_name and not resolved_process_id:
@@ -1476,7 +1485,7 @@ get_task.
         group_ids = resolve_group_ids(api_key, org_id, group_names or [])
 
         if not user_ids and not guest_emails and not group_ids:
-            raise ToolError(
+            raise Refusal(
                 "At least one assignee is required. Provide 'user_names', 'user_emails', 'guest_emails', or 'group_names'."
             )
 
@@ -1488,11 +1497,11 @@ get_task.
 
         resolved_task_type = task_type or "task"
         if resolved_task_type not in _TASK_TYPES:
-            raise ToolError(
+            raise Refusal(
                 f"task_type must be one of: {', '.join(sorted(_TASK_TYPES))}"
             )
         if max_assignable is not None and max_assignable <= 0:
-            raise ToolError("max_assignable must be a positive integer")
+            raise Refusal("max_assignable must be a positive integer")
 
         _validate_task_form_fields(form_fields)
 
@@ -1692,7 +1701,7 @@ WRONG usage (will fail or create a misleading audit):
             Updated task object with reopened status
         """
         if not reason.strip():
-            raise ToolError(
+            raise Refusal(
                 "reason is required. The native Tallyfy UI requires a reason "
                 "before reopening a task. Please provide an explanation."
             )
@@ -1811,7 +1820,7 @@ detached, but an empty list you DO pass means "unassign everyone here".
         """
         _refuse_status_on_update(status, "complete_task", "reopen_task")
         if owners is not None and not isinstance(owners, dict):
-            raise ToolError(
+            raise Refusal(
                 "owners must be a dict with 'users', 'guests' and 'groups' keys, "
                 'e.g. {"users": [123], "guests": [], "groups": []}'
             )
@@ -2027,7 +2036,7 @@ CORRECT usage:
             status, "complete_standalone_task", "reopen_standalone_task"
         )
         if owners is not None and not isinstance(owners, dict):
-            raise ToolError(
+            raise Refusal(
                 "owners must be a dict with 'users', 'guests' and 'groups' keys, "
                 'e.g. {"users": [123], "guests": [], "groups": []}'
             )
@@ -2227,7 +2236,7 @@ WRONG usage (will fail or create a misleading audit):
             Updated task object with reopened status
         """
         if not reason.strip():
-            raise ToolError(
+            raise Refusal(
                 "reason is required. The native Tallyfy UI requires a reason "
                 "before reopening a task. Please provide an explanation."
             )
@@ -2317,7 +2326,7 @@ CORRECT usage:
             task = sdk.tasks.get_standalone_task(org_id, task_id)
             run_id = task.run_id
             if run_id:
-                raise ToolError(
+                raise Refusal(
                     f"Task {task_id} belongs to process {run_id}, so it was not "
                     "deleted. delete_standalone_task deletes only a standalone "
                     "task that is not part of a process."
@@ -2430,7 +2439,7 @@ PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor a
             'note' for a guest whose code the API does not give.
         """
         if guest_id is None and not guest_email:
-            raise ToolError(
+            raise Refusal(
                 "At least one of 'guest_id' or 'guest_email' must be provided."
             )
         status = _normalize_task_status_filter(status) or "all"
@@ -2450,7 +2459,7 @@ PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor a
                 if cursor:
                     raise cursor_refused()
                 if guest_id is None:
-                    raise ToolError(
+                    raise Refusal(
                         f"status=stalled is not available for the guest '{guest_email}'. It is read from the "
                         "guest's own page, and Tallyfy does not open that page for you. Use another status."
                     )

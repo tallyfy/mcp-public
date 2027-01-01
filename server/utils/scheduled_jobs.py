@@ -6,10 +6,11 @@ api-v2 stores. Everything here is pure, so the decisions can be tested without a
 network. The tools call api-v2 through SDK 4.0's ``sdk.recurring_jobs``
 (tallyfy/sdk#199), and the jobs read here are its typed ``RecurringJob`` objects.
 
-Two api-v2 contracts are live at once, and they read the same body differently:
+Two api-v2 contracts read the same body differently. api-v2#8974 brought the second one, and
+production has it too since 2026-10-31:
 
 ===============================  =======================================  ==========================================
-                                 api-v2 ``production`` (``0e89c2406``)     api-v2 ``master``, staging (api-v2#8974)
+                                 before api-v2#8974 (``0e89c2406``)       since api-v2#8974
 ===============================  =======================================  ==========================================
 ``start_date``, ``start_time``   read in UTC                              read in the organization's time zone
 weekly days                      ``schedule.day_of_week``, one integer    ``schedule.days_of_week``, a list
@@ -29,12 +30,12 @@ and the probe created nothing on either.
 A job is CREATED only on the organization reading (owner decision 2026-10-15 on
 tallyfy/mcp#1604). Two reviews found that a schedule converted to UTC cannot keep
 its local day on production's roll in several cases, and that every job saved
-that way would move when api-v2#8974 reaches production. So on the UTC reading
-``schedule_process_launch`` refuses with ``UTC_CREATE_REFUSAL`` and nothing here
+that way would have moved when api-v2#8974 reached production. So on the UTC reading
+``schedule_process_launch`` answers ``ZONE_NOT_CONFIRMED`` and nothing here
 converts a time. Listing, reading, pausing, resuming and deleting work on both
 readings, and pause and resume send the stored times back unchanged (the SDK's
-``set_recurring_job_status`` re-sends the job as read). Creation on production
-comes back once #8974 is promoted there (tallyfy/work-queue#4020).
+``set_recurring_job_status`` re-sends the job as read). Every api-v2 we run
+reads the organization's zone now, so this answer is a ``Fault`` (#2001).
 
 A job runs as its owner, kept in ``data.created_by``. api-v2#11639 adds
 ``PUT recurring-jobs/{id}/owner`` (admins only) and a top-level ``owner`` object,
@@ -94,9 +95,9 @@ FINISHED_MESSAGE = (
 )
 
 # What schedule_process_launch answers on the UTC reading, before any create.
-UTC_CREATE_REFUSAL = (
-    "Scheduled launches through the assistant are not available on this Tallyfy "
-    "server yet, so nothing was scheduled. Listing, reading, pausing, resuming and "
+ZONE_NOT_CONFIRMED = (
+    "Tallyfy did not confirm that it reads schedule times in the organization's "
+    "time zone, so nothing was scheduled. Listing, reading, pausing, resuming and "
     "deleting scheduled jobs still work."
 )
 

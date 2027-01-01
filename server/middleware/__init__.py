@@ -16,6 +16,9 @@ Available middleware:
 - RemovedToolHintsMiddleware: Answers the 7 tool names removed in #492 with
   a ToolError naming the current path, instead of a bare unknown-tool error.
   Also a FastMCP tool middleware, registered above scope enforcement.
+- ExpectedToolErrorsMiddleware: Writes a mark into the result of a tool error
+  this server expected, so the chat host does not report it to Sentry (#729).
+  Also a FastMCP tool middleware, registered first, so it sees every refusal.
 - DiscoverWithoutAuth: Wraps the transport ENDPOINT, not the app. Lets a
   no-token, single, exact `server/discover` reach the unwrapped transport and
   sends every other request through RequireAuthMiddleware unchanged (#1317).
@@ -29,6 +32,7 @@ from middleware.auth_error import AuthErrorMiddleware
 from middleware.connect_membership import ConnectMembershipCheck
 from middleware.discover_without_auth import DiscoverWithoutAuth
 from middleware.downstream_auth_challenge import DownstreamAuthChallengeMiddleware
+from middleware.expected_tool_errors import ExpectedToolErrorsMiddleware
 from middleware.rate_limit import RateLimitMiddleware
 from middleware.removed_tool_hints import RemovedToolHintsMiddleware
 from middleware.request_logging import RequestLoggingMiddleware
@@ -41,6 +45,7 @@ __all__ = [
     "DownstreamAuthChallengeMiddleware",
     "ToolScopeEnforcementMiddleware",
     "RemovedToolHintsMiddleware",
+    "ExpectedToolErrorsMiddleware",
     "DiscoverWithoutAuth",
     "ConnectMembershipCheck",
 ]

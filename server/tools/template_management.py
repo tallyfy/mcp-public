@@ -28,6 +28,8 @@ from utils.authoring_payloads import (
 )
 from utils.confirmations import FIRST_CALL, preview_first
 from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
     handle_tallyfy_errors,
     is_unreadable_answer,
     name_lookup_miss_class,
@@ -111,7 +113,7 @@ def _resolve_template_folder_name_to_id(sdk, org_id: str, folder_name: str) -> s
             match = _find_folder_by_name(folders, folder_name)
             if match:
                 return str(match.id)
-        raise ToolError(
+        raise Refusal(
             f"Template folder '{folder_name}' not found. Use get_template_folders to see available folders."
         )
     except ToolError:
@@ -313,7 +315,7 @@ def _normalize_step_deadline(step_data: dict) -> None:
 
     option = deadline["option"]
     if not isinstance(option, str):
-        raise ToolError(
+        raise Refusal(
             f"deadline.option must be a string, got {type(option).__name__}. "
             f"Valid values: {' or '.join(_STEP_DEADLINE_OPTIONS)}."
         )
@@ -324,7 +326,7 @@ def _normalize_step_deadline(step_data: dict) -> None:
     elif key in _STEP_DEADLINE_OPTION_ALIASES:
         resolved = _STEP_DEADLINE_OPTION_ALIASES[key]
     else:
-        raise ToolError(
+        raise Refusal(
             f"deadline.option {option!r} is not a value Tallyfy stores. Use "
             f"'from' (the UI shows this as \"after\" the anchor) or 'prior_to' "
             f"(shown as \"before\" it). api-v2 accepts any string here and then "
@@ -403,7 +405,7 @@ def _validate_step_participants(step_data: dict) -> None:
             continue
         value = step_data[key]
         if not isinstance(value, list):
-            raise ToolError(
+            raise Refusal(
                 f"step_data.{key} must be {shape}, got "
                 f"{type(value).__name__} {value!r}. Nothing was sent."
             )
@@ -412,7 +414,7 @@ def _validate_step_participants(step_data: dict) -> None:
     if assignees:
         bad = [item for item in assignees if not isinstance(item, int)]
         if bad:
-            raise ToolError(
+            raise Refusal(
                 "step_data.assignees must be a list of member ids (integers). "
                 f"These are not: {bad!r}. Use get_organization_users to look up "
                 "a member id, or pass an email in 'guests' instead. Nothing was "
@@ -424,7 +426,7 @@ def _validate_step_participants(step_data: dict) -> None:
             continue
         value = step_data[key]
         if not isinstance(value, dict):
-            raise ToolError(
+            raise Refusal(
                 f"step_data.{key} must be {shape}, got "
                 f"{type(value).__name__} {value!r}. Nothing was sent."
             )
@@ -434,7 +436,7 @@ def _validate_step_participants(step_data: dict) -> None:
         # The SDK's own predicate, verbatim: None is allowed, anything else must
         # be an int greater than zero.
         if value is not None and not (isinstance(value, int) and value > 0):
-            raise ToolError(
+            raise Refusal(
                 "step_data.max_assignable must be a positive integer or null, "
                 f"got {type(value).__name__} {value!r}. Nothing was sent."
             )
@@ -481,7 +483,7 @@ def _resolve_template_name(sdk, org_id: str, template_name: str) -> str:
         if error_class is None:
             raise
         raise tag_error_class(
-            ToolError(
+            Refusal(
                 f"{e} Use search_for_templates to find it by keyword, or "
                 f"get_all_templates to list what this organization has, then call "
                 f"get_template with the id."
@@ -617,13 +619,13 @@ def _check_step_offset(step_offset: int, template: Dict[str, Any] | None = None)
     names the largest valid one rather than failing inside the outline.
     """
     if step_offset < 0:
-        raise ToolError(f"step_offset must be 0 or more, got {step_offset}.")
+        raise Refusal(f"step_offset must be 0 or more, got {step_offset}.")
     if template is None or not step_offset:
         return
     steps = template.get("steps")
     count = len(steps) if isinstance(steps, list) else 0
     if step_offset >= count:
-        raise ToolError(
+        raise Refusal(
             f"step_offset={step_offset} is past the end: this template has {count} "
             f"steps, so the largest valid step_offset is {max(count - 1, 0)}."
         )
@@ -648,7 +650,7 @@ def _normalize_step_payload(step_data: dict, valid_keys, rejected_keys) -> dict:
     # competing with an explicit 'summary', which would make intent ambiguous.
     if "description" in normalized:
         if "summary" in normalized:
-            raise ToolError(
+            raise Refusal(
                 "step_data has both 'summary' and 'description'. They are the same "
                 "field; pass only 'summary'."
             )
@@ -661,7 +663,7 @@ def _normalize_step_payload(step_data: dict, valid_keys, rejected_keys) -> dict:
             else f"'{key}': not a step field"
             for key in unknown
         ]
-        raise ToolError(
+        raise Refusal(
             "step_data contains keys the API will discard, so nothing was sent. "
             + "; ".join(details)
             + ". Valid keys: "
@@ -714,7 +716,7 @@ def _refuse_a_step_that_adds_its_own_template(template_id: str, changes: dict) -
         return
     adds_in_place = launch.get("tasks_within_process") in (True, 1, "1")
     if adds_in_place and str(launch.get("id") or "").lower() == template_id.lower():
-        raise ToolError(
+        raise Refusal(
             "A step cannot add its own template's steps to the process it is in: "
             "completing it would add the same steps again, this step among them. "
             "To start this template as a new process instead, send "
@@ -734,14 +736,14 @@ def _require_complete_step_deadline(step_data: dict) -> None:
     if deadline is None:
         return
     if not isinstance(deadline, dict):
-        raise ToolError(
+        raise Refusal(
             f"deadline must be a dict carrying "
             f"{', '.join(_STEP_DEADLINE_KEYS)}, got "
             f"{type(deadline).__name__}."
         )
     missing = [key for key in _STEP_DEADLINE_KEYS if key not in deadline]
     if missing:
-        raise ToolError(
+        raise Refusal(
             f"To change a deadline, send all four keys together: "
             f"{{'value': 3, 'unit': 'days', 'option': 'from', 'step': 'start_run'}}. "
             f"Yours is missing {', '.join(missing)}. Read the current deadline with "
@@ -771,7 +773,7 @@ def _assert_deadline_option_is_storable(payload: dict) -> None:
         return
     option = deadline["option"]
     if option not in _STEP_DEADLINE_OPTIONS:
-        raise ToolError(
+        raise Refusal(
             f"Refusing to send deadline.option {option!r}: Tallyfy stores only "
             f"{' and '.join(repr(o) for o in _STEP_DEADLINE_OPTIONS)}. api-v2 "
             f"would accept this with a 200 and then never apply the offset."
@@ -857,7 +859,7 @@ def _write_step(write, *args, **kwargs):
             )
         else:
             message = str(exc)
-        raise ToolError(message) from exc
+        raise Fault(message) from exc
 
 
 def register_template_management_tools(mcp):
@@ -917,10 +919,10 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
             exceeds the result ceiling
         """
         if not template_id.strip() and not template_name.strip():
-            raise ToolError("Either template_id or template_name must be provided")
+            raise Refusal("Either template_id or template_name must be provided")
 
         if template_id.strip() and template_name.strip():
-            raise ToolError("Only one of template_id or template_name should be provided")
+            raise Refusal("Only one of template_id or template_name should be provided")
         _check_step_offset(step_offset)
 
         api_key, org_id = get_authenticated_credentials()
@@ -1189,7 +1191,7 @@ REQUIRED: Both 'template_id' and 'step_id' must be provided (32-character hex st
                     break
 
             if not target_step:
-                raise ToolError(f"Step {step_id} not found in template {template_id}")
+                raise Refusal(f"Step {step_id} not found in template {template_id}")
 
             return ToolResult(
                 content={
@@ -1301,10 +1303,10 @@ offering a guest slot, send 'allow_guest_owners': False through update_step.
             try:
                 assignees = json.loads(assignees)
             except (json.JSONDecodeError, ValueError):
-                raise ToolError('assignees must be a dict like {"users": [10026]} or {"guests": ["alice@example.com"]} or {"users": [10026], "guests": ["alice@example.com"]}')
+                raise Refusal('assignees must be a dict like {"users": [10026]} or {"guests": ["alice@example.com"]} or {"users": [10026], "guests": ["alice@example.com"]}')
 
         if not isinstance(assignees, dict):
-            raise ToolError('assignees must be a dict like {"users": [10026]} or {"guests": ["alice@example.com"]} or {"users": [10026], "guests": ["alice@example.com"]}')
+            raise Refusal('assignees must be a dict like {"users": [10026]} or {"guests": ["alice@example.com"]} or {"users": [10026], "guests": ["alice@example.com"]}')
 
         # `or []` on both: an explicit null means "none given", not a type error.
         # Strict guidance in the description, lenient parsing here.
@@ -1312,17 +1314,17 @@ offering a guest slot, send 'allow_guest_owners': False through update_step.
         guest_emails = assignees.get('guests') or []
 
         if not isinstance(user_ids, list):
-            raise ToolError("assignees['users'] must be a list of numeric user IDs")
+            raise Refusal("assignees['users'] must be a list of numeric user IDs")
         for user_id in user_ids:
             if not isinstance(user_id, int):
-                raise ToolError(f"User ID {user_id!r} must be an integer")
+                raise Refusal(f"User ID {user_id!r} must be an integer")
 
         if not isinstance(guest_emails, list):
-            raise ToolError("assignees['guests'] must be a list of email addresses")
+            raise Refusal("assignees['guests'] must be a list of email addresses")
         validated_guests = []
         for guest_email in guest_emails:
             if not isinstance(guest_email, str):
-                raise ToolError(f"Guest email {guest_email!r} must be a string")
+                raise Refusal(f"Guest email {guest_email!r} must be a string")
             try:
                 # check_deliverability=False: syntax only, NO DNS lookup, so a
                 # transient DNS failure cannot fail the call and this tool's OWN
@@ -1334,7 +1336,7 @@ offering a guest slot, send 'allow_guest_owners': False through update_step.
                     validate_email(guest_email, check_deliverability=False).normalized
                 )
             except EmailNotValidError as exc:
-                raise ToolError(f"Invalid email address: {exc}")
+                raise Refusal(f"Invalid email address: {exc}")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -1393,7 +1395,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             Dictionary containing updated step information
         """
         if not isinstance(description, str) or not description.strip():
-            raise ToolError("description cannot be empty")
+            raise Refusal("description cannot be empty")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -1458,7 +1460,7 @@ To MOVE a step use reorder_step; for questions use add_form_field_to_step.
             Dictionary containing the updated step, carrying the SAME id
         """
         if not isinstance(step_data, dict) or not step_data:
-            raise ToolError(
+            raise Refusal(
                 "step_data must be a non-empty dict naming the fields to change, "
                 "e.g. {'deadline': {'value': 3, 'unit': 'days', "
                 "'option': 'from', 'step': 'start_run'}}. Nothing was sent."
@@ -1540,9 +1542,9 @@ step_data keys:
             Dictionary containing created step information
         """
         if 'title' not in step_data:
-            raise ToolError("step_data must contain 'title' field")
+            raise Refusal("step_data must contain 'title' field")
         if not step_data['title']:
-            raise ToolError("step_data.title must not be empty")
+            raise Refusal("step_data.title must not be empty")
 
         step_data = _normalize_step_data(step_data)
         position = step_data.pop("position", None)
@@ -1832,21 +1834,21 @@ DO NOT call get_template just to read its steps. Use this tool instead.""",
         """
         wanted = step_id.strip()
         if text_offset and not full_text:
-            raise ToolError(
+            raise Refusal(
                 "text_offset only means anything with full_text=True. Without it "
                 "the text is capped per string, not paged."
             )
         if text_offset < 0:
-            raise ToolError(f"text_offset must be 0 or more, got {text_offset}.")
+            raise Refusal(f"text_offset must be 0 or more, got {text_offset}.")
         if step_offset < 0:
-            raise ToolError(f"step_offset must be 0 or more, got {step_offset}.")
+            raise Refusal(f"step_offset must be 0 or more, got {step_offset}.")
         if step_offset and wanted:
-            raise ToolError(
+            raise Refusal(
                 "step_offset pages the list of steps, and step_id already selects "
                 "one step. Pass one or the other."
             )
         if full_text and not wanted:
-            raise ToolError(
+            raise Refusal(
                 "full_text=True requires a step_id. Call "
                 "get_template_steps(template_id=...) first to find the step you want, "
                 "then re-read that one step with full_text=True."
@@ -1872,7 +1874,7 @@ DO NOT call get_template just to read its steps. Use this tool instead.""",
             if wanted:
                 steps = [st for st in steps if str(getattr(st, "id", "")) == wanted]
                 if not steps:
-                    raise ToolError(
+                    raise Refusal(
                         f"Step '{wanted}' was not found in template '{template_id}'. "
                         "Call get_template_steps(template_id=...) to list the step ids."
                     )
@@ -1898,7 +1900,7 @@ DO NOT call get_template just to read its steps. Use this tool instead.""",
                         structured_content=None,
                     )
                 except ValueError as exc:
-                    raise ToolError(str(exc)) from exc
+                    raise Refusal(str(exc)) from exc
 
             if wanted:
                 return ToolResult(
@@ -1907,7 +1909,7 @@ DO NOT call get_template just to read its steps. Use this tool instead.""",
                 )
 
             if step_offset and step_offset >= len(steps):
-                raise ToolError(
+                raise Refusal(
                     f"step_offset={step_offset} is past the end: template "
                     f"'{template_id}' has {len(steps)} steps, so the largest valid "
                     f"step_offset is {max(len(steps) - 1, 0)}."
@@ -2070,13 +2072,13 @@ Field variables in HTML: read tallyfy://variable-markup.""",
             Updated template object. With owner_id and no confirmation_id, the preview instead.
         """
         if not template_data:
-            raise ToolError("template_data must include at least one field to update (e.g. title, summary)")
+            raise Refusal("template_data must include at least one field to update (e.g. title, summary)")
         owner = None
         if "owner_id" in template_data:
             owner = str(template_data["owner_id"])
             if len(template_data) > 1 or not owner.isdecimal():
-                raise ToolError("Nothing was sent: 'owner_id' is a member's numeric id, and it goes in a call of "
-                                "its own, because the person confirms it first.")
+                raise Refusal("Nothing was sent: 'owner_id' is a member's numeric id, and it goes in a call of "
+                              "its own, because the person confirms it first.")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -2106,7 +2108,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                     org_id, template_id=template_id, with_="prerun"
                 )
                 if not current:
-                    raise ToolError(
+                    raise Fault(
                         f"Could not read template {template_id} to preserve its existing "
                         f"assignees, so this partial update was not sent. Retry, or pass "
                         # The nosec must sit on a line INSIDE the string node, so it
@@ -2132,7 +2134,7 @@ Field variables in HTML: read tallyfy://variable-markup.""",
                         continue  # caller is setting it explicitly; respect that
                     value = getattr(current, field, None)
                     if not isinstance(value, list):
-                        raise ToolError(
+                        raise Fault(
                             f"Template {template_id} did not return its current "
                             f"'{field}', so a partial update would wipe them. Nothing "
                             f"was sent. Pass '{field}' explicitly to set it outright."  # nosec B608 - not SQL either; same shape as the message above.
@@ -2195,7 +2197,7 @@ CORRECT usage:
             New template object (the clone)
         """
         if not new_name or not new_name.strip():
-            raise ToolError("new_name cannot be empty")
+            raise Refusal("new_name cannot be empty")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -2578,13 +2580,13 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
         add_members, remove_members = sorted(add_member_ids or []), sorted(remove_member_ids or [])
         add_groups, remove_groups = sorted(add_group_ids or []), sorted(remove_group_ids or [])
         if not (add_members or remove_members or add_groups or remove_groups):
-            raise ToolError(
+            raise Refusal(
                 "Nothing was sent: say what to change with add_member_ids, remove_member_ids, "
                 "add_group_ids or remove_group_ids."
             )
         both = [i for i in add_members if i in remove_members] + [g for g in add_groups if g in remove_groups]
         if both:
-            raise ToolError(f"Nothing was sent: {both} is both added and removed in one call. Pass each id once.")
+            raise Refusal(f"Nothing was sent: {both} is both added and removed in one call. Pass each id once.")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk, \
@@ -2595,7 +2597,7 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
             unknown = [m for m in add_members if m not in names.members] + [
                 g for g in add_groups if g not in names.groups]
             if unknown:
-                raise ToolError(
+                raise Refusal(
                     f"Nothing was sent: {unknown} is not a current member or group of this "
                     f"organization. Member ids come from get_organization_users and group ids "
                     f"from get_groups."
@@ -2603,13 +2605,13 @@ A Light member, or someone who cannot edit the template, is refused and nothing 
             change = plan_change(before, permission, add_members, remove_members, add_groups,
                                  remove_groups, names.members, creator_id, dual_versions)
             if change.creator_unclear:
-                raise ToolError(creator_unclear_refusal(change, template_id, names))
+                raise Refusal(creator_unclear_refusal(change, template_id, names))
             if not change.changed:
                 return ToolResult(content=unchanged_result(change, template_id, names), structured_content=None)
             if change.opens_elsewhere:
-                raise ToolError(elsewhere_refusal(change, template_id))
+                raise Refusal(elsewhere_refusal(change, template_id))
             if change.opens and not open_to_everyone:
-                raise ToolError(open_refusal(change, template_id, names))
+                raise Refusal(open_refusal(change, template_id, names))
             preview = preview_first(
                 "update_template_permissions", org_id,
                 {"template_id": template_id, "permission": permission,
@@ -2645,7 +2647,7 @@ def _read_template_permissions(sdk, org_id: str, template_id: str, changing: boo
         raise refusal(e, template_id, changing) or e
     unread = unread_lists(permissions)
     if unread:
-        raise ToolError(
+        raise Fault(
             f"Tallyfy's answer for the permissions of template {template_id} left out "
             f"{', '.join(unread)}, so they cannot be shown or changed safely. Nothing was changed."
         )
@@ -2663,7 +2665,7 @@ def _creator_dual_versions_and_title(sdk, org_id: str, template_id: str) -> tupl
     except TallyfyError as e:
         raise refusal(e, template_id, changing=True) or e
     if template is None or template.created_by is None or template.dual_version_enabled is None:
-        raise ToolError(
+        raise Fault(
             f"Tallyfy's answer for template {template_id} did not say who created it or whether "
             f"dual versions are on, so its permissions cannot be changed safely. Nothing was changed."
         )
@@ -2676,8 +2678,8 @@ def _member_named(sdk, org_id: str, member_id: int) -> str:
     try:
         names = Names.from_rows(members_by_id(sdk, org_id, [member_id]), [])
         if not names.members:
-            raise ToolError(f"Nothing was changed: {member_id} is not a member of this organization. "
-                            f"Member ids come from get_organization_users.")
+            raise Refusal(f"Nothing was changed: {member_id} is not a member of this organization. "
+                          f"Member ids come from get_organization_users.")
     except TallyfyError as e:
         if not names_refused(e):
             raise

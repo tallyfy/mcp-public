@@ -366,6 +366,16 @@ TOOL_ERROR_CLASSES: FrozenSet[str] = frozenset({
     "unknown",               # nothing above applied
 })
 
+# ---------------------------------------------------------------------------
+# An error this server expected (#729)
+# ---------------------------------------------------------------------------
+# `middleware/expected_tool_errors` writes the key into the `_meta` of a tool
+# error that is a `Refusal` (`utils/fastmcp_errors`). The chat host reads the key
+# and logs such a call at WARNING, so a wrong id from the model is not a Sentry
+# event on either side. The host keeps its own copy of the key
+# (`host/client/exceptions.py`), and a regression test holds the two equal.
+EXPECTED_TOOL_ERROR_META_KEY = "com.tallyfy/expected_error"
+
 # Sensitive parameter keys (redacted from logs)
 SENSITIVE_KEYS: FrozenSet[str] = frozenset({
     "api_key",

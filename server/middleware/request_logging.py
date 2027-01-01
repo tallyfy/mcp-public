@@ -814,9 +814,6 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 transaction.set_tag("method", method)
                 transaction.set_tag("path", shown_path)
                 transaction.set_tag("has_auth", has_auth)
-                if org_id:
-                    # Only set first 8 chars for privacy
-                    transaction.set_tag("org_id", org_id)
                 if mcp_method:
                     transaction.set_tag("mcp_method", mcp_method)
                 if mcp_tool_name:
@@ -975,10 +972,10 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                     org_id = 'unknown'
                     org_id_source = None
                 if should_trace and transaction:
-                    # The tag set before call_next carried the best-effort value.
-                    # Overwrite it with whatever the authoritative pass settled
-                    # on, including 'unknown', rather than leaving Sentry
-                    # disagreeing with the durable record beside it.
+                    # The only place that sets this tag, so Sentry names the same
+                    # organization as the durable record. A request that raises
+                    # never gets here and carries no organization, rather than
+                    # one the caller named and nobody checked (#1224).
                     transaction.set_tag("org_id", org_id)
                 # Record transaction data
                 if should_trace and transaction:

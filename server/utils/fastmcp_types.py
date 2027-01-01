@@ -566,6 +566,14 @@ PageCursor = Annotated[Optional[str], Field(
     ),
 )]
 
+ListCursor = Annotated[Optional[str], Field(
+    description=(
+        "Goes on where the previous answer was cut, in place of 'page'. Leave "
+        "unset for the start of the list. Set it only to the 'next_cursor' of "
+        "the previous answer, unchanged, and keep every other argument as it was."
+    ),
+)]
+
 # Date/time types
 DateString = Annotated[Optional[str], Field(
     description="Date in ISO format or natural language",

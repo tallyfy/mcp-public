@@ -22,8 +22,9 @@ were removed get a hint; guessing at unknown names would turn every typo
 into confident misdirection.
 """
 
-from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
+
+from utils.fastmcp_errors import Fault
 
 # The #492 removal set (plus convert_document_to_html, added by PR #382 and
 # removed with the rest). Keys are the exact names external clients still
@@ -81,5 +82,5 @@ class RemovedToolHintsMiddleware(Middleware):
         message = getattr(context, "message", None)
         name = getattr(message, "name", None)
         if isinstance(name, str) and name in REMOVED_TOOL_HINTS:
-            raise ToolError(REMOVED_TOOL_HINTS[name])
+            raise Fault(REMOVED_TOOL_HINTS[name])
         return await call_next(context)

@@ -25,7 +25,11 @@ from utils import query_engine, scheduled_jobs as sj
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
 from utils.fastmcp_errors import (
     UNREADABLE_ANSWER_ERROR_TYPES,
+    Fault,
+    Refusal,
     _extract_api_message,
+    _in_place_of_the_text,
+    _is_login_problem_403,
     classify_tool_error,
     classify_upstream_status,
     handle_tallyfy_errors,
@@ -99,14 +103,15 @@ def _resolve_folder_name_to_id(sdk, org_id: str, folder_name: str) -> str:
             for f in folders:
                 if hasattr(f, "name") and f.name and f.name.lower() == folder_name.lower():
                     return str(f.id)
-        raise ToolError(
+        raise Refusal(
             f"Folder '{folder_name}' not found. Use get_process_folders to see available process folders."
         )
     except ToolError:
         raise
     except Exception as e:
-        raise ToolError(
-            f"Could not look up folder '{folder_name}': {e}. "
+        # The chat host knows a refused login by this whole text (host/client/login_refusal.py).
+        raise Fault(
+            f"Could not look up folder '{folder_name}': {_in_place_of_the_text(e) or e}. "
             f"Provide a folder ID directly, or use get_process_folders to list available folders."
         )
 
@@ -194,7 +199,7 @@ A page far down the list takes longer, so narrow a long list with a filter, or u
         # Validate run_type values upfront so the LLM gets a clear error rather
         # than a silent passthrough that returns misleading results (issue #160).
         if run_type is not None and run_type not in ("procedure", "document", "form"):
-            raise ToolError(
+            raise Refusal(
                 f"Invalid run_type '{run_type}'. Valid values: 'procedure', 'document', 'form'."
             )
 
@@ -386,7 +391,7 @@ WRONG:
             Launched process (run) object with ID, name, status, and task details
         """
         if not name or not name.strip():
-            raise ToolError("name cannot be empty")
+            raise Refusal("name cannot be empty")
 
         # Refuse a malformed address before anything is created, naming the
         # value. api-v2's ValidGuestEmail stays the authority on whether a
@@ -527,7 +532,7 @@ REQUIRED: 'run_id' plus at least one of: 'name', 'summary', or 'starred'.""",
             Updated process object
         """
         if name is None and summary is None and starred is None:
-            raise ToolError("At least one of name, summary, or starred must be provided")
+            raise Refusal("At least one of name, summary, or starred must be provided")
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -542,7 +547,7 @@ REQUIRED: 'run_id' plus at least one of: 'name', 'summary', or 'starred'.""",
                 bucket = _unread_run_assignee_bucket(exc)
                 if bucket is None:
                     raise
-                raise ToolError(
+                raise Fault(
                     f"Process {run_id} did not return its current '{bucket}', so "
                     f"updating it would detach every member and group from a "
                     f"running process. Nothing was sent."
@@ -721,7 +726,7 @@ def _launch_type_id(types: List[RecurringJobType]) -> int:
     for job_id, key in _job_keys_by_id(types).items():
         if key == sj.LAUNCH_JOB_KEY:
             return job_id
-    raise ToolError(
+    raise Fault(
         "This organization's Tallyfy offers no launch-process scheduled job, so a "
         "launch cannot be scheduled."
     )
@@ -756,7 +761,7 @@ def _schedule_reading(sdk, org_id: str) -> str:
         # api-v2 answered the no-name create with a 2xx: a job may have been saved.
         # An upstream fault, classed as handle_tallyfy_errors classes this error.
         raise tag_error_class(
-            ToolError(
+            Fault(
                 "Tallyfy accepted a scheduled job request that has no name, which it should "
                 "always refuse, so nothing was scheduled. Check get_scheduled_jobs for a job "
                 "with no name and delete it."
@@ -764,10 +769,10 @@ def _schedule_reading(sdk, org_id: str) -> str:
             classify_tool_error(exc, None),
         ) from exc
     except TallyfyError as exc:
-        raise ToolError(
+        raise Fault(
             "Could not tell whether this Tallyfy server reads schedule times in UTC or in "
             "the organization's time zone, so nothing was scheduled. "
-            f"Tallyfy answered: {exc}"
+            f"Tallyfy answered: {_extract_api_message(exc)}"
         ) from exc
     return sj.READING_ORGANIZATION if supported else sj.READING_UTC
 
@@ -777,7 +782,7 @@ def _read_job(sdk, org_id: str, job_id: int) -> RecurringJob:
         return sdk.recurring_jobs.get_recurring_job(org_id, job_id)
     except TallyfyError as exc:
         if is_unreadable_answer(exc):
-            raise ToolError(
+            raise Fault(
                 f"Scheduled job {job_id} did not come back as a job, so nothing was changed."
             ) from exc
         raise
@@ -790,7 +795,7 @@ def _put_status(sdk, org_id: str, job: RecurringJob, status: str) -> RecurringJo
         saved = sdk.recurring_jobs.set_recurring_job_status(org_id, job, status)
     except TallyfyPayloadError as exc:
         # Refused before sending: the job read back lacks a key the PUT requires.
-        raise ToolError(
+        raise Fault(
             f"Scheduled job {job.id} did not come back whole, so it was not changed: {exc}"
         ) from exc
     except TallyfyError as exc:
@@ -799,7 +804,7 @@ def _put_status(sdk, org_id: str, job: RecurringJob, status: str) -> RecurringJo
         saved = None
     if saved is None or saved.status != status:
         got = saved.status if saved is not None else None
-        raise ToolError(
+        raise Fault(
             f"Tallyfy answered the change but scheduled job {job.id} reads back with "
             f"status {got!r}, not {status!r}. Read it with get_scheduled_job."
         )
@@ -813,7 +818,7 @@ def _read_job_to_change(sdk, org_id: str, job_id: int) -> RecurringJob:
     except TallyfyError as exc:
         if getattr(exc, "status_code", None) == 404:
             raise tag_error_class(
-                ToolError(
+                Refusal(
                     f"Scheduled job {job_id} was not found, or this account cannot see it, "
                     "so nothing was changed. get_scheduled_jobs lists the jobs it can see."
                 ),
@@ -831,31 +836,52 @@ def _member_by_email(sdk, org_id: str, email: str) -> Dict[str, Any]:
     """
     for member in find_members(sdk, org_id, emails=[email]):
         return {"id": member_id(member.id), "full_name": member.name, "email": member.email}
-    raise ToolError(
+    raise Refusal(
         f"No member of this organization has the email {email!r}, so nothing was changed. "
         "A scheduled job's owner must be a member, not a guest. get_organization_users "
         "lists the members."
     )
 
 
+def _resume_refusal(exc: TallyfyError, job: RecurringJob) -> BaseException:
+    """What to raise when api-v2 refuses to resume a job: plain words when it runs
+    once and its time has passed, and otherwise the error as it came."""
+    body = getattr(exc, "response_data", None)
+    errors = body.get("errors") if isinstance(body, dict) else None
+    if (
+        getattr(exc, "status_code", None) == 422
+        and job.max_occurrences == 1
+        and isinstance(errors, dict)
+        and "start_date" in errors
+    ):
+        return Refusal(
+            f"Scheduled job {job.id} runs once and its time has passed, so it "
+            "cannot be resumed. Schedule a new one with schedule_process_launch, "
+            "then delete this one with delete_scheduled_job. Tallyfy said: "
+            f"{'; '.join(str(m) for m in errors['start_date'])}"
+        )
+    return exc
+
+
 def _owner_change_refusal(exc: TallyfyError, job_id: int, new_owner: str, current: str) -> BaseException:
     """What to raise when api-v2 refuses PUT recurring-jobs/{id}/owner
     (sdk.recurring_jobs.change_recurring_job_owner).
 
-    403, 422 and the two 404s get their own words. Anything else, a 401
-    included, goes back to handle_tallyfy_errors as it came, so the
-    re-authentication path still runs.
+    403, 422 and the two 404s get their own words. Anything else, a 401 or a
+    403 about the login included, goes back to handle_tallyfy_errors as it came,
+    so the re-authentication path still runs. All but the missing route are
+    normal answers (``Refusal``). That one means an API that is too old.
     """
     status = getattr(exc, "status_code", None)
-    if status == 403:
+    if status == 403 and not _is_login_problem_403(exc):
         message = sj.OWNER_ADMIN_ONLY
         reason = _extract_api_message(exc)
         if reason:
             message += f" Tallyfy said: {reason}"
-        return tag_error_class(ToolError(message), classify_upstream_status(status))
+        return tag_error_class(Refusal(message), classify_upstream_status(status))
     if status == 422:
         return tag_error_class(
-            ToolError(
+            Refusal(
                 f"Tallyfy refused {new_owner} as the owner of scheduled job {job_id}, so "
                 f"nothing was changed: {_extract_api_message(exc)}"
             ),
@@ -865,12 +891,12 @@ def _owner_change_refusal(exc: TallyfyError, job_id: int, new_owner: str, curren
         which = sj.owner_route_answer(getattr(exc, "response_data", None))
         if which == sj.OWNER_404_ROUTE:
             return tag_error_class(
-                ToolError(f"{sj.OWNER_ROUTE_MISSING} Scheduled job {job_id} still runs as {current}."),
+                Fault(f"{sj.OWNER_ROUTE_MISSING} Scheduled job {job_id} still runs as {current}."),
                 classify_upstream_status(status),
             )
         if which == sj.OWNER_404_JOB:
             return tag_error_class(
-                ToolError(
+                Refusal(
                     f"Scheduled job {job_id} was not found when the owner was changed, so "
                     "nothing was changed. It may have just been deleted: read it with "
                     "get_scheduled_jobs."
@@ -1063,7 +1089,7 @@ WHEN, in the organization's LOCAL time (get_scheduled_job_types gives the zone).
 
 WHAT: process_name is the name every launched process gets, so name it after what it tracks. prerun optionally fills kickoff fields, keyed by field id as in launch_process.
 
-The reply says which zone Tallyfy reads the time in, the first run in local time, and the next run. A Tallyfy server that still reads schedule times in UTC cannot take a new job from this tool: it says scheduled launches are not available yet and creates nothing.
+The reply says which zone Tallyfy reads the time in, the first run in local time, and the next run. The tool creates nothing when Tallyfy does not confirm that it reads the time in the organization's zone.
 
 To change a schedule, schedule a new job and delete the old one.
 
@@ -1130,18 +1156,18 @@ WRONG:
         """
         name = (process_name or "").strip()
         if not name:
-            raise ToolError(
+            raise Refusal(
                 "process_name cannot be blank. Every launched process takes this name, and "
                 "a job with none launches processes with a blank name."
             )
         if len(name) > sj.PROCESS_NAME_MAX:
-            raise ToolError(f"process_name is {len(name)} characters; Tallyfy takes up to {sj.PROCESS_NAME_MAX}.")
+            raise Refusal(f"process_name is {len(name)} characters; Tallyfy takes up to {sj.PROCESS_NAME_MAX}.")
         label = (job_name or "").strip() or name[: sj.JOB_NAME_MAX].strip()
         if len(label) > sj.JOB_NAME_MAX:
-            raise ToolError(f"job_name is {len(label)} characters; Tallyfy takes up to {sj.JOB_NAME_MAX}.")
+            raise Refusal(f"job_name is {len(label)} characters; Tallyfy takes up to {sj.JOB_NAME_MAX}.")
         note = (description or "").strip() or None
         if note is not None and len(note) > sj.DESCRIPTION_MAX:
-            raise ToolError(f"description is {len(note)} characters; Tallyfy takes up to {sj.DESCRIPTION_MAX}.")
+            raise Refusal(f"description is {len(note)} characters; Tallyfy takes up to {sj.DESCRIPTION_MAX}.")
         kickoff = normalize_keyed_payload(prerun, "prerun")
 
         planning = dict(
@@ -1157,20 +1183,21 @@ WRONG:
         try:
             sj.plan_schedule(**planning, tz_name=None)
         except sj.ScheduleInputError as exc:
-            raise ToolError(str(exc)) from exc
+            raise Refusal(str(exc)) from exc
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
             # Create only where api-v2 reads the time in the organization's zone
             # (owner decision 2026-10-15, utils/scheduled_jobs.py). Nothing is
-            # converted to UTC, so on the UTC reading nothing is created.
+            # converted to UTC, so on the UTC reading nothing is created. A Fault:
+            # staging and production both have the organization reading (api-v2#8974).
             if _schedule_reading(sdk, org_id) != sj.READING_ORGANIZATION:
-                raise ToolError(sj.UTC_CREATE_REFUSAL)
+                raise Fault(sj.ZONE_NOT_CONFIRMED)
             zone = _org_timezone(sdk, org_id)
             try:
                 plan = sj.plan_schedule(**planning, tz_name=zone, now=_utc_now())
             except sj.ScheduleInputError as exc:
-                raise ToolError(str(exc)) from exc
+                raise Refusal(str(exc)) from exc
             types = _job_types(sdk, org_id)
             type_id = _launch_type_id(types)
 
@@ -1205,7 +1232,7 @@ WRONG:
                 )
             except TallyfyError as exc:
                 if is_unreadable_answer(exc):
-                    raise ToolError(
+                    raise Fault(
                         "Tallyfy answered the request but returned no job. Check get_scheduled_jobs "
                         "before scheduling again, so the launch is not scheduled twice."
                     ) from exc
@@ -1274,7 +1301,7 @@ Returns the job as Tallyfy stored it, with status paused and no next run.""",
             job = _read_job(sdk, org_id, job_id)
             status = job.status
             if status == "completed":
-                raise ToolError(sj.FINISHED_MESSAGE)
+                raise Refusal(sj.FINISHED_MESSAGE)
             changed = status != "paused"
             if changed:
                 job = _put_status(sdk, org_id, job, "paused")
@@ -1320,28 +1347,16 @@ Returns the job as Tallyfy stored it, with its next run where Tallyfy reports it
             job = _read_job(sdk, org_id, job_id)
             status = job.status
             if status == "completed":
-                raise ToolError(sj.FINISHED_MESSAGE)
+                raise Refusal(sj.FINISHED_MESSAGE)
             changed = status != "active"
             if changed:
                 try:
                     job = _put_status(sdk, org_id, job, "active")
                 except TallyfyError as exc:
-                    body = getattr(exc, "response_data", None)
-                    errors = body.get("errors") if isinstance(body, dict) else None
-                    one_time = job.max_occurrences == 1
-                    if (
-                        getattr(exc, "status_code", None) == 422
-                        and one_time
-                        and isinstance(errors, dict)
-                        and "start_date" in errors
-                    ):
-                        raise ToolError(
-                            f"Scheduled job {job_id} runs once and its time has passed, so it "
-                            "cannot be resumed. Schedule a new one with schedule_process_launch, "
-                            "then delete this one with delete_scheduled_job. Tallyfy said: "
-                            f"{'; '.join(str(m) for m in errors['start_date'])}"
-                        ) from exc
-                    raise
+                    refusal = _resume_refusal(exc, job)
+                    if refusal is exc:
+                        raise
+                    raise refusal from exc
             keys = _job_keys_by_id(_job_types(sdk, org_id))
             zone = _org_timezone(sdk, org_id)
         described = sj.describe_job(job, tz_name=zone, job_keys=keys)
@@ -1393,7 +1408,7 @@ When Tallyfy refuses, the reply says why and nothing changes: only admins may do
         try:
             user_id, email = sj.parse_new_owner(new_owner)
         except sj.ScheduleInputError as exc:
-            raise ToolError(str(exc)) from exc
+            raise Refusal(str(exc)) from exc
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
@@ -1426,18 +1441,18 @@ When Tallyfy refuses, the reply says why and nothing changes: only admins may do
                 saved = sdk.recurring_jobs.get_recurring_job(org_id, job_id)
             except TallyfyError as exc:
                 if is_unreadable_answer(exc):
-                    raise ToolError(
+                    raise Fault(
                         f"Tallyfy answered the owner change, but scheduled job {job_id} did not read "
                         "back as a job, so the new owner is not confirmed. Read it with get_scheduled_job."
                     ) from exc
-                raise ToolError(
+                raise Fault(
                     f"Tallyfy answered the owner change, but reading scheduled job {job_id} "
                     f"back failed, so the new owner is not confirmed: {_extract_api_message(exc)}"
                 ) from exc
 
         owner = sj.job_owner(saved)
         if owner is None or not sj.same_user(owner.get("id"), user_id):
-            raise ToolError(
+            raise Fault(
                 f"Tallyfy answered the owner change, but scheduled job {job_id} reads back "
                 f"owned by {sj.owner_label(owner)}, not {wanted}. Read it with get_scheduled_job."
             )
@@ -1513,14 +1528,14 @@ To stop a job for a while instead, use pause_scheduled_job.""",
                 sdk.recurring_jobs.get_recurring_job(org_id, job_id)
             except TallyfyError as exc:
                 if is_unreadable_answer(exc):
-                    raise ToolError(still_there) from exc
+                    raise Fault(still_there) from exc
                 if getattr(exc, "status_code", None) != 404:
-                    raise ToolError(
+                    raise Fault(
                         f"Tallyfy answered the delete, but reading scheduled job {job_id} back "
-                        f"failed, so whether it is gone is not known: {exc}"
+                        f"failed, so whether it is gone is not known: {_extract_api_message(exc)}"
                     ) from exc
             else:
-                raise ToolError(still_there)
+                raise Fault(still_there)
         return ToolResult(
             content={
                 "deleted": True,

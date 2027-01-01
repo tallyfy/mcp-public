@@ -22,9 +22,22 @@ Where each fact comes from, all measured on staging 2026-09-29:
   (``type=execution``, tallyfy/api-v2#10997); an API that refuses the filter is
   asked for the whole feed, and the rows are picked out here (tallyfy/mcp#1936).
   Its default sort is newest first, so a page cap drops the OLDEST checks. The
-  tool reports the latest check of each rule among the rows it read. A rule last
-  checked before those rows looks like one never checked, so the answer says
-  when the cap was hit.
+  tool reports the latest check of each rule among the rows it read, and when
+  the rule last fired if that check did not fire. A rule last checked before
+  those rows looks like one never checked, so the answer says when the cap was
+  hit, and claims no more than those rows show (tallyfy/mcp#1932).
+* **Checks after a firing.** With tallyfy/api-v2#10434 a show or hide rule that
+  fired is checked again when an answer changes. When it no longer holds, the
+  row's ``audit_state`` says what was undone (``reversed``) or left as it was
+  (``kept``, with the reason), keyed by task id as ``actions`` is.
+* **Checks the reader does not get.** The feed leaves out a check that names a
+  top secret task the reader may not see (``hideTopSecretTasksTheMemberMayNotSee``
+  in ``ActivityFeedRepository``), and does not say so. So a rule without a check
+  is never called unchecked: the answer says no check was found that this
+  account may see, in the same words whether or not one was left out. A check
+  that fired names the tasks it changed, and one that did not fire names none of
+  them. So for a rule that acts on a step with no task here, a check that did not
+  fire does not show that it never fired, and the answer uses the same words.
 * **The steps.** ``POST tasks/query`` with ``process eq <run>`` lists the
   hidden tasks too (``status: auto-skipped``), and only the tasks the caller may
   see. A row names its step by alias, and an automation names its target by step
@@ -66,6 +79,10 @@ step open, who has it now, and could an old rule still move it. Read on api-v2
   Where it does not, the API answers 422 and the tool falls back to paging the
   whole feed. Either read stops when the call's time budget runs
   out, and that process is then reported as not checked (tallyfy/mcp#1520).
+* The feed leaves out a check that names a top secret task the caller may not
+  see, unless the caller is an administrator. So for anyone else a rule with no
+  executed row may have fired, and the answer says only that no such check was
+  found (tallyfy/mcp#2005).
 """
 
 import logging
@@ -82,7 +99,12 @@ from tallyfy.models import TaskQueryRow
 
 from metrics import track_tool_execution
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
-from utils.fastmcp_errors import handle_tallyfy_errors
+from utils.fastmcp_errors import (
+    Fault,
+    Refusal,
+    _is_login_problem_403,
+    handle_tallyfy_errors,
+)
 from utils.fastmcp_types import (
     GenericDict,
     OptionalTaskId,
@@ -119,6 +141,25 @@ HIDDEN_STATUS = "auto-skipped"
 
 NO_EVALUATION = "no evaluation recorded"
 EVALUATIONS_RECORDED = "evaluations recorded"
+
+# Where a check was looked for and not found. The feed does not say that it left out a check
+# this account may not see, and a read that stopped at MAX_FEED_PAGES did not reach the rest.
+THIS_ACCOUNT_MAY_SEE = "that this account may see"
+IN_THE_ENTRIES_READ = "in the entries that were read"
+
+# When a rule last fired, where only a later check shows that it did.
+BEFORE_ITS_LATEST_CHECK = "before its latest check"
+
+# Why a check did not show or hide a step (``BaseAction::KEPT_*``).
+_KEPT_BECAUSE = {
+    "work_started": "work on it has started",
+    "other_automation": "another automation still shows or hides it",
+}
+# The third reason is about a deadline, and the same check can show or hide the step.
+_KEPT_DEADLINE = "deadline_set_by_hand"
+
+# What undoing a show or a hide did to the step.
+_UNDONE_BY = {"undo show": "hid the step again", "undo hide": "showed the step again"}
 
 # How the record names a condition's subject, in the words a person uses.
 _SUBJECT_KINDS = {
@@ -158,6 +199,11 @@ LIMITS = [
     "not the value that was read at the time.",
     "Hiding a step at launch because a show rule targets it writes no record.",
 ]
+
+MAY_MISS_A_FIRING = (
+    "Tallyfy leaves out a check that names a task this account may not see, and does not say so. A "
+    "rule that acts on a step with no task listed here may have fired in such a check."
+)
 
 TASKS_NOT_LISTED = (
     "Tallyfy listed none of this process's tasks for this account, so its steps are not counted, "
@@ -253,7 +299,7 @@ def read_run_with_version(sdk, org_id: str, process_id: str) -> Dict[str, Any]:
         process = sdk.tasks.get_process(org_id, process_id, with_="checklist.steps")
     except TallyfyError as exc:
         if getattr(exc, "status_code", None) == 404:
-            raise ToolError(
+            raise Refusal(
                 f"No process with id {process_id} was found in this organization. "
                 "A process id is the 32-character id of a running process, not a "
                 "template id or a task id."
@@ -261,7 +307,7 @@ def read_run_with_version(sdk, org_id: str, process_id: str) -> Dict[str, Any]:
         raise
     run = model_document(process)
     if not isinstance(run, dict) or not run.get("id"):
-        raise ToolError(f"No process with id {process_id} was found in this organization.")
+        raise Fault(f"No process with id {process_id} was found in this organization.")
     version = run.get("checklist")
     if isinstance(version, dict):
         # A retired version comes back without its steps, so None reads as []
@@ -350,7 +396,7 @@ def read_run_tasks(sdk, org_id: str, run: Dict[str, Any]) -> Tuple[List[dict], b
 def _task_refused(task_id: str, process_id: str) -> ToolError:
     """For a task that is not in the whole list, and for one that api-v2 will not give alone.
     Neither says whether the task is in another process or hidden from this account."""
-    return ToolError(
+    return Refusal(
         f"Task {task_id} could not be read. It is not in process {process_id}, or this account "
         "may not see it. get_tasks_for_process lists the tasks in a process."
     )
@@ -369,7 +415,8 @@ def read_asked_task(sdk, org_id: str, process_id: str, task_id: str) -> dict:
     try:
         task = sdk.tasks.get_task(org_id, process_id, task_id)
     except TallyfyError as exc:
-        if getattr(exc, "status_code", None) not in (403, 404):
+        status = getattr(exc, "status_code", None)
+        if status not in (403, 404) or (status == 403 and _is_login_problem_403(exc)):
             raise
         raise _task_refused(task_id, process_id)
     return {
@@ -499,7 +546,8 @@ def read_automation_checks(sdk, org_id: str, process_id: str) -> Tuple[List[dict
 # ---------------------------------------------------------------------------
 
 def latest_checks(checks: List[dict]) -> Dict[str, Dict[str, Any]]:
-    """The newest evaluation of each automation, and how often each was checked."""
+    """The newest evaluation of each automation, how often each was checked, and the
+    newest one in which it fired."""
     ordered = sorted(
         checks,
         key=lambda r: (_iso(r.get("created_at")) or "", r.get("id") or 0),
@@ -507,10 +555,16 @@ def latest_checks(checks: List[dict]) -> Dict[str, Dict[str, Any]]:
     latest: Dict[str, Dict[str, Any]] = {}
     for row in ordered:
         automation_id = row["audit_state"]["automation_id"]
-        entry = latest.setdefault(automation_id, {"row": row, "count": 0})
+        entry = latest.setdefault(automation_id, {"row": row, "count": 0, "fired": None})
         entry["row"] = row
         entry["count"] += 1
+        if _executed(row):
+            entry["fired"] = row
     return latest
+
+
+def _executed(row: Dict[str, Any]) -> bool:
+    return _first(row.get("verb")) == "executed"
 
 
 class _Version:
@@ -708,20 +762,31 @@ def _describe_template_condition(condition: Dict[str, Any], version: _Version) -
     return described
 
 
-def _actions_taken(row: Dict[str, Any], version: _Version) -> List[Dict[str, Any]]:
-    actions = row["audit_state"].get("actions")
-    if not isinstance(actions, dict):
+def _tasks_named(row: Dict[str, Any], key: str, version: _Version,
+                 details: Callable[[Dict[str, Any]], Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The tasks under one key of the record: ``actions``, ``reversed`` or ``kept``."""
+    named = row["audit_state"].get(key)
+    if not isinstance(named, dict):
         return []
     out = []
-    for task_id, taken in actions.items():
-        if not isinstance(taken, dict):
+    for task_id, recorded in named.items():
+        if not isinstance(recorded, dict):
             continue
-        entry: Dict[str, Any] = {"task_id": task_id, "actions": taken.get("actions") or []}
-        title = taken.get("title") or (version.task_by_id.get(task_id) or {}).get("title")
+        entry: Dict[str, Any] = {"task_id": task_id, **details(recorded)}
+        title = recorded.get("title") or (version.task_by_id.get(task_id) or {}).get("title")
         if title:
             entry["task_title"] = title
         out.append(entry)
     return out
+
+
+def _actions_of(recorded: Dict[str, Any]) -> Dict[str, Any]:
+    return {"actions": recorded.get("actions") or []}
+
+
+def _reason_of(recorded: Dict[str, Any]) -> Dict[str, Any]:
+    reason: Any = recorded.get("reason")
+    return {"because": _KEPT_BECAUSE.get(reason, reason)}
 
 
 def _first_logic_dropped(conditions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -735,25 +800,47 @@ def _first_logic_dropped(conditions: List[Dict[str, Any]]) -> List[Dict[str, Any
     return conditions
 
 
-def _latest_check(entry: Optional[Dict[str, Any]], automation_id: str, version: _Version) -> Optional[Dict[str, Any]]:
-    if not entry:
-        return None
+def _latest_check(entry: Dict[str, Any], automation_id: str, version: _Version) -> Dict[str, Any]:
     row = entry["row"]
-    verb = _first(row.get("verb"))
-    return {
+    check = {
         "checked_at": _iso(row.get("created_at")),
-        "outcome": "executed" if verb == "executed" else "did not execute",
+        "outcome": "executed" if _executed(row) else "did not execute",
         "conditions": _first_logic_dropped([
             _describe_logged_condition(rule, automation_id, version)
             for rule in row["audit_state"].get("rules") or []
             if isinstance(rule, dict)
         ]),
-        "actions_taken": _actions_taken(row, version),
+        "actions_taken": _tasks_named(row, "actions", version, _actions_of),
         "times_checked": entry["count"],
     }
+    if entry["count"] > 1 or not _executed(row):
+        # Not said of a rule's first check, whose answer stays as it was before tallyfy/mcp#1932. That
+        # one can leave a step as it was too, when work on the step has started.
+        undone = _tasks_named(row, "reversed", version, _actions_of)
+        kept = [
+            task for task in _tasks_named(row, "kept", version, _reason_of)
+            if task["because"] != _KEPT_DEADLINE
+        ]
+        if undone:
+            check["actions_undone"] = undone
+        if kept:
+            check["left_as_it_was"] = kept
+    return check
 
 
-def _rule_entry(automation: Dict[str, Any], entry: Optional[Dict[str, Any]], version: _Version) -> Dict[str, Any]:
+def _no_evaluation(rules: List[dict], feed_complete: bool) -> str:
+    """What to say when no check of ``rules`` was found. With no rule there is none to find."""
+    if not rules:
+        return NO_EVALUATION
+    return f"no evaluation {_where_looked(feed_complete)}"
+
+
+def _where_looked(feed_complete: bool) -> str:
+    return THIS_ACCOUNT_MAY_SEE if feed_complete else IN_THE_ENTRIES_READ
+
+
+def _rule_entry(automation: Dict[str, Any], entry: Optional[Dict[str, Any]], version: _Version,
+                feed_complete: bool) -> Dict[str, Any]:
     automation_id = automation["id"]
     name = automation.get("automated_alias")
     if not name and entry:
@@ -763,9 +850,8 @@ def _rule_entry(automation: Dict[str, Any], entry: Optional[Dict[str, Any]], ver
         "name": name,
         "targets": version.targets(automation),
     }
-    check = _latest_check(entry, automation_id, version)
-    if check is None:
-        result["latest_check"] = NO_EVALUATION
+    if not entry:
+        result["latest_check"] = _no_evaluation([automation], feed_complete)
         conditions = sorted(
             (c for c in automation.get("conditions") or [] if isinstance(c, dict)),
             key=lambda c: c.get("position") or 0,
@@ -774,7 +860,13 @@ def _rule_entry(automation: Dict[str, Any], entry: Optional[Dict[str, Any]], ver
             _describe_template_condition(c, version) for c in conditions
         ])
     else:
-        result["latest_check"] = check
+        check = result["latest_check"] = _latest_check(entry, automation_id, version)
+        if not _executed(entry["row"]):
+            if entry["fired"]:
+                result["last_fired_at"] = _iso(entry["fired"].get("created_at"))
+            elif "actions_undone" in check or "left_as_it_was" in check:
+                # Only a rule that fired has something to undo or to leave.
+                result["last_fired_at"] = BEFORE_ITS_LATEST_CHECK
     return result
 
 
@@ -797,14 +889,17 @@ def _sentence(text: str) -> str:
     return text if text.rstrip('"').endswith((".", "?", "!")) else text + "."
 
 
-def _unmet_sentences(rule: Dict[str, Any], when: str) -> List[str]:
+def _unmet_sentences(rule: Dict[str, Any], latest: str, never_fired: bool) -> List[str]:
     check = rule["latest_check"]
     unmet = [c for c in check["conditions"] if c.get("met") is False]
     if not unmet:
-        return [f"{_quoted(rule['name'])} did not fire at its latest check ({when})."]
+        return [f"{_quoted(rule['name'])} did not fire at {latest}."]
     noun = "this condition was" if len(unmet) == 1 else "these conditions were"
+    start = (
+        f"has not fired. At {latest}" if never_fired else f"did not fire at {latest}, where"
+    )
     out = [_sentence(
-        f"{_quoted(rule['name'])} has not fired. At its latest check ({when}) {noun} "
+        f"{_quoted(rule['name'])} {start} {noun} "
         "not met: " + "; ".join(_condition_phrase(c) for c in unmet)
     )]
     for condition in unmet:
@@ -823,23 +918,98 @@ def _unmet_sentences(rule: Dict[str, Any], when: str) -> List[str]:
     return out
 
 
+def _fired(rule: Dict[str, Any]) -> Optional[str]:
+    """When a rule last fired, as "at <time>", or None when no check shows that it did."""
+    check = rule["latest_check"]
+    if isinstance(check, dict) and check["outcome"] == "executed":
+        return f"at {_readable_time(check['checked_at'])}"
+    earlier = rule.get("last_fired_at")
+    if earlier == BEFORE_ITS_LATEST_CHECK:
+        return earlier
+    return f"at {_readable_time(earlier)}" if earlier else None
+
+
+def _explains(rule: Dict[str, Any]) -> bool:
+    """Whether a firing of this rule can be why the step is shown or hidden now: its latest check
+    fired, or left the step as it was. Any other check after a firing gave up what the rule did."""
+    check = rule["latest_check"]
+    return isinstance(check, dict) and (
+        check["outcome"] == "executed" or "left_this_step_as_it_was" in check
+    )
+
+
+def _hid_again_at(rule: Dict[str, Any]) -> str:
+    """When the latest check undid this rule's show and hid the step again, or "" when it did not."""
+    check = rule["latest_check"]
+    hid = isinstance(check, dict) and "undo show" in check.get("actions_undone_on_this_step", [])
+    return check["checked_at"] or "" if hid else ""
+
+
+def _checked_later(rule: Dict[str, Any]) -> bool:
+    """Whether a check after a firing has something to say about this step."""
+    check = rule["latest_check"]
+    return "last_fired_at" in rule or (isinstance(check, dict) and "left_this_step_as_it_was" in check)
+
+
+def _may_miss_a_firing(automation: Dict[str, Any], version: _Version) -> bool:
+    """Whether Tallyfy can have left out a check in which this rule fired, while it gives the
+    others: one of the rule's steps has no task here, so it may be a task this account may not see.
+    """
+    return any("step_id" in target for target in version.targets(automation))
+
+
+def _rule_sentences(rule: Dict[str, Any], label: str, feed_complete: bool, all_seen: bool,
+                    firing_said: bool = False) -> List[str]:
+    """What the checks that were found say about one show or hide rule, in time order."""
+    check = rule["latest_check"]
+    if not isinstance(check, dict):
+        return [f"No check of {label} was found {_where_looked(feed_complete)}."]
+    fired = _fired(rule)
+    out = [f"{label} fired {fired}."] if fired and not firing_said else []
+    if check["outcome"] != "executed":
+        latest = "its latest check" if all_seen else f"the latest check {THIS_ACCOUNT_MAY_SEE}"
+        out += _unmet_sentences(
+            rule, f"{latest} ({_readable_time(check['checked_at'])})",
+            never_fired=feed_complete and all_seen and not fired,
+        )
+    out += [
+        f"Tallyfy then {_UNDONE_BY.get(verb, verb)}, because the rule no longer applied."
+        for verb in check.get("actions_undone_on_this_step") or []
+    ]
+    if "left_this_step_as_it_was" in check:
+        out.append(
+            f"Tallyfy then did not show or hide the step, because {check['left_this_step_as_it_was']}."
+        )
+    return out
+
+
 def _task_reason(task: Dict[str, Any], hidden: bool, show_rules: List[Dict[str, Any]],
-                 hide_rules: List[Dict[str, Any]], any_check: bool) -> Optional[str]:
-    """One plain paragraph built only from the version's rules and the record."""
+                 hide_rules: List[Dict[str, Any]], any_check: bool,
+                 feed_complete: bool, may_miss: Set[str]) -> Optional[str]:
+    """One plain paragraph built only from the version's rules and the record.
+
+    None when neither explains the step. It says "recorded" only of rules that were all checked
+    in a feed read to its end. Otherwise it says where the checks were looked for. ``may_miss``
+    holds the ids of the rules of which a firing may have been left out.
+    """
+    def all_seen(rule):
+        return rule["automation_id"] not in may_miss
+
     title = _quoted(task.get("title") or "This step")
-
-    def fired(rule):
-        check = rule["latest_check"]
-        return isinstance(check, dict) and check["outcome"] == "executed"
-
-    def when(rule):
-        return _readable_time(rule["latest_check"]["checked_at"])
+    where = _where_looked(feed_complete)
+    all_found = feed_complete and all(
+        isinstance(r["latest_check"], dict) and all_seen(r) for r in show_rules or hide_rules
+    )
 
     def names(rules):
         return " and ".join(_quoted(r["name"]) for r in rules)
 
+    def hide_label(rule):
+        return f"The hide rule {_quoted(rule['name'])}"
+
     parts: List[str] = []
     if hidden:
+        fired_hides = [r for r in hide_rules if _fired(r)]
         if show_rules:
             one = len(show_rules) == 1
             parts.append(
@@ -849,46 +1019,59 @@ def _task_reason(task: Dict[str, Any], hidden: bool, show_rules: List[Dict[str, 
                 "of its show rules fires."
             )
             for rule in show_rules:
-                if not isinstance(rule["latest_check"], dict):
-                    parts.append(f"No check of {_quoted(rule['name'])} is recorded.")
-                elif fired(rule):
-                    parts.append(f"{_quoted(rule['name'])} fired at {when(rule)}.")
-                else:
-                    parts.extend(_unmet_sentences(rule, when(rule)))
-            for rule in hide_rules:
-                if fired(rule):
-                    parts.append(f"The hide rule {_quoted(rule['name'])} fired at {when(rule)}.")
-        else:
-            fired_hides = [r for r in hide_rules if fired(r)]
-            if fired_hides:
-                parts.append(f"{title} is hidden.")
-                parts.extend(
-                    f"The hide rule {_quoted(r['name'])} fired at {when(r)}." for r in fired_hides
-                )
-            elif any_check:
-                parts.append(f"{title} is hidden, and no recorded rule check hid it.")
+                parts.extend(_rule_sentences(rule, _quoted(rule["name"]), feed_complete, all_seen(rule)))
+        elif fired_hides:
+            parts.append(f"{title} is hidden.")
+        elif any_check and all_found:
+            parts.append(f"{title} is hidden, and no recorded rule check hid it.")
+        elif any_check or hide_rules:
+            parts.append(f"{title} is hidden, and no rule check {where} hid it.")
+        for rule in fired_hides:
+            parts.extend(_rule_sentences(rule, hide_label(rule), feed_complete, all_seen(rule)))
     else:
-        fired_shows = [r for r in show_rules if fired(r)]
-        if fired_shows:
+        # When the end of a show rule hid the step, an older check does not explain why it shows.
+        hidden_again = max(map(_hid_again_at, show_rules), default="")
+        causes = [
+            r for r in show_rules if _explains(r) and (r["latest_check"]["checked_at"] or "") >= hidden_again
+        ]
+        ended = [r for r in show_rules if _fired(r) and r not in causes]
+        unfired = [r for r in hide_rules if not _fired(r)]
+        later = [r for r in show_rules + hide_rules if _checked_later(r) or r in ended]
+        if causes:
             parts.append(
                 f"{title} is showing because "
                 + " and ".join(
-                    f"the show rule {_quoted(r['name'])} fired at {when(r)}" for r in fired_shows
+                    f"the show rule {_quoted(r['name'])} fired {_fired(r)}" for r in causes
                 )
                 + "."
             )
+        elif ended:
+            parts.append(f"{title} is showing.")
         elif show_rules:
+            firing = "a recorded firing" if all_found else f"a firing {where}"
+            parts.append(f"{title} is showing, and no show rule that targets it has {firing}.")
+        elif unfired:
+            one = len(unfired) == 1
+            verb = "has" if one else "have"
             parts.append(
-                f"{title} is showing, and no show rule that targets it has a recorded firing."
+                f"{title} is showing. No show rule targets it, and the hide "
+                f"{'rule' if one else 'rules'} {names(unfired)} "
+                f"{f'{verb} not fired' if all_found else f'{verb} no firing {where}'}."
             )
-        elif hide_rules:
-            unfired = [r for r in hide_rules if not fired(r)]
-            if unfired:
-                parts.append(
-                    f"{title} is showing. No show rule targets it, and the hide "
-                    f"{'rule' if len(unfired) == 1 else 'rules'} {names(unfired)} "
-                    f"{'has' if len(unfired) == 1 else 'have'} not fired."
-                )
+        elif later:
+            parts.append(f"{title} is showing. No show rule targets it.")
+        for rule in later:
+            label = _quoted(rule["name"]) if rule in show_rules else hide_label(rule)
+            parts.extend(
+                _rule_sentences(rule, label, feed_complete, all_seen(rule), firing_said=rule in causes)
+            )
+    # An older check can only matter when a show or hide rule targets the step, and alone this
+    # sentence would explain nothing.
+    if parts and (show_rules or hide_rules) and not feed_complete:
+        parts.append(
+            f"Only the newest {PAGE_SIZE * MAX_FEED_PAGES} entries were read, so an older check "
+            "may be missing here, even one in which a rule fired."
+        )
     return " ".join(parts) if parts else None
 
 
@@ -914,6 +1097,10 @@ def _compact_for_whole_process(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not check.get("actions_taken"):
             check.pop("actions_taken", None)
     return answers
+
+
+def _verbs_on_task(named: List[Dict[str, Any]], task_id: str) -> List[str]:
+    return [verb for entry in named if entry["task_id"] == task_id for verb in entry["actions"]]
 
 
 def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict],
@@ -968,7 +1155,7 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         result["limits"].append(
             "The search for this process's rule checks stopped after the newest "
             f"{PAGE_SIZE * MAX_FEED_PAGES} entries, and there are more. Older rule checks are not "
-            "counted, and a rule last checked before those entries is shown as never checked."
+            "counted, so a rule shown here without a check may have been checked earlier."
         )
     if not tasks_complete:
         result["limits"].append(
@@ -983,14 +1170,20 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         )
     if version.automations and not checks and feed_complete:
         result["limits"].append(
-            "No rule check is recorded for this process at all. Tallyfy checks rules, "
-            "and hides show-rule steps at launch, only on Pro plans and trials."
+            f"No rule check {THIS_ACCOUNT_MAY_SEE} was found for this process. Tallyfy checks "
+            "rules, and hides show-rule steps at launch, only on Pro plans and trials."
         )
     elif version.automations and not checks:
         result["limits"].append(
             f"None of the newest {PAGE_SIZE * MAX_FEED_PAGES} entries is a rule check of this "
             "process. Older entries were not read, and a rule check may be among them."
         )
+
+    may_miss = {a["id"] for a in version.automations if _may_miss_a_firing(a, version)}
+
+    def say_what_may_miss(rules):
+        if any(a["id"] in may_miss and a["id"] in latest for a in rules):
+            result["limits"].append(MAY_MISS_A_FIRING)
 
     if task_id:
         task = version.task_by_id.get(task_id)
@@ -999,19 +1192,21 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         step_id = task.get("step_id")
         hidden = task.get("status") == HIDDEN_STATUS
         targeting = [a for a in version.automations if version.verbs_on_step(a, step_id)]
+        say_what_may_miss(targeting)
         rules = []
         for automation in targeting:
-            entry = _rule_entry(automation, latest.get(automation["id"]), version)
+            entry = _rule_entry(automation, latest.get(automation["id"]), version, feed_complete)
             entry.pop("targets", None)
             entry["acts_on_this_step"] = version.verbs_on_step(automation, step_id)
             check = entry["latest_check"]
             if isinstance(check, dict):
-                check["actions_taken_on_this_step"] = [
-                    verb
-                    for taken in check.pop("actions_taken")
-                    if taken.get("task_id") == task_id
-                    for verb in taken.get("actions") or []
-                ]
+                check["actions_taken_on_this_step"] = _verbs_on_task(check.pop("actions_taken"), task_id)
+                undone = _verbs_on_task(check.pop("actions_undone", []), task_id)
+                if undone:
+                    check["actions_undone_on_this_step"] = undone
+                for kept in check.pop("left_as_it_was", []):
+                    if kept["task_id"] == task_id:
+                        check["left_this_step_as_it_was"] = kept["because"]
             rules.append(entry)
         show_rules = [r for r in rules if "show" in r["acts_on_this_step"]]
         hide_rules = [r for r in rules if "hide" in r["acts_on_this_step"]]
@@ -1024,7 +1219,9 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
             "status": task.get("status"),
             "hidden": hidden,
         }
-        result["evaluation"] = EVALUATIONS_RECORDED if any_check else NO_EVALUATION
+        result["evaluation"] = (
+            EVALUATIONS_RECORDED if any_check else _no_evaluation(targeting, feed_complete)
+        )
         result["rules_targeting_this_step"] = rules
         if show_rules:
             result["hidden_at_launch"] = {
@@ -1037,13 +1234,15 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
                 "show_rules": [r["name"] for r in show_rules],
             }
         result["reason"] = (
-            _task_reason(task, hidden, show_rules, hide_rules, any_check) if rules else None
+            _task_reason(task, hidden, show_rules, hide_rules, any_check, feed_complete, may_miss)
+            if rules else None
         )
         return sanitize_for_user_text(result)
 
+    say_what_may_miss(version.automations)
     checked = [a for a in version.automations if a["id"] in latest]
     unchecked = [a for a in version.automations if a["id"] not in latest]
-    entries = [_rule_entry(a, latest[a["id"]], version) for a in checked]
+    entries = [_rule_entry(a, latest[a["id"]], version, feed_complete) for a in checked]
     # Newest check first, the order the feed itself uses, so that when the 25 KB
     # cap trims the list it is the oldest checks that go.
     entries.sort(
@@ -1062,8 +1261,14 @@ def build_explanation(run: Dict[str, Any], tasks: List[dict], checks: List[dict]
         ),
         "steps": len(tasks) if tasks_listed else None,
     }
-    result["evaluation"] = EVALUATIONS_RECORDED if entries else NO_EVALUATION
+    result["evaluation"] = (
+        EVALUATIONS_RECORDED if entries else _no_evaluation(version.automations, feed_complete)
+    )
     result["rules_never_checked"] = [a.get("automated_alias") for a in unchecked]
+    if unchecked and entries and feed_complete:
+        result["limits"].append(
+            f"'rules_never_checked' names the rules without a check {THIS_ACCOUNT_MAY_SEE}."
+        )
     if answers_now:
         result["kickoff_answers_now"] = answers_now
     result["rule_checks"] = entries
@@ -1122,7 +1327,7 @@ def read_template_with_steps(sdk, org_id: str, template_id: str) -> Dict[str, An
         found = sdk.templates.get_template(org_id, template_id=template_id, with_="steps")
     except TallyfyError as exc:
         if getattr(exc, "status_code", None) == 404:
-            raise ToolError(
+            raise Refusal(
                 f"No template with id {template_id} was found in this organization. "
                 "A template id is the 32-character id of a template, not a process id "
                 "or a step id."
@@ -1130,7 +1335,7 @@ def read_template_with_steps(sdk, org_id: str, template_id: str) -> Dict[str, An
         raise
     template = model_document(found) if found is not None else None
     if not isinstance(template, dict) or not template.get("id"):
-        raise ToolError(f"No template with id {template_id} was found in this organization.")
+        raise Fault(f"No template with id {template_id} was found in this organization.")
     steps = required_list(template.get("steps"), f"the steps of template {template_id}")
     template["steps"] = [s for s in steps if isinstance(s, dict)]
     return template
@@ -1240,6 +1445,18 @@ def read_executed_automations(sdk, org_id: str, process_id: str,
             state["feed_filter"] = False
     rows, complete = _read_feed(sdk, org_id, process_id, deadline)
     return _executed_automation_ids(rows, process_id), complete
+
+
+def _gets_every_check(sdk, org_id: str) -> bool:
+    """Whether the feed holds every rule check for this account, which only an administrator's does.
+
+    No when the role could not be read, because the answer then claims less.
+    """
+    try:
+        return getattr(sdk.users.get_current_user_info(org_id), "role", None) == "admin"
+    except TallyfyError as exc:
+        logger.info("Could not read the caller's role in %s: %s", org_id, exc)
+        return False
 
 
 def _buckets(raw: Any) -> Dict[str, list]:
@@ -1446,13 +1663,26 @@ def _rule_effects(rules: List[Dict[str, Any]], names: "_Names") -> List[str]:
     return effects
 
 
-def _rule_warning(names: List[str], effects: List[str]) -> str:
+def _rule_warning(names: List[str], effects: List[str], may_have_fired: bool) -> str:
     one = len(names) == 1
+    rules = (
+        f"{'rule' if one else 'rules'} {' and '.join(_quoted(n) for n in names)} from the "
+        "template version this process launched with"
+    )
+    if may_have_fired:
+        found = (
+            f"No check {THIS_ACCOUNT_MAY_SEE} shows that the {rules} fired here, so "
+            f"{'it' if one else 'each'} may or may not have fired already. If "
+            f"{'it' if one else 'one'} has not, and it fires"
+        )
+    else:
+        found = (
+            f"The {rules} {'has' if one else 'have'} not fired here yet. If "
+            f"{'it fires' if one else 'one fires'}"
+        )
     return (
-        f"The {'rule' if one else 'rules'} {' and '.join(_quoted(n) for n in names)} from the "
-        f"template version this process launched with {'has' if one else 'have'} not fired "
-        f"here yet. If {'it fires' if one else 'one fires'} later while this task is open, it "
-        f"will {' or '.join(effects)}, which can undo a change made now."
+        f"{found} later while this task is open, it will {' or '.join(effects)}, which can undo "
+        "a change made now."
     )
 
 
@@ -1480,8 +1710,44 @@ def _page_of(pairs: List[Tuple[dict, dict]], offset: int) -> List[Tuple[dict, di
     return pairs[offset:offset + OPEN_TASKS_PAGE_SIZE]
 
 
+# Why a process was not checked for old assignment rules: what its tasks say, and what "limits"
+# says, in the order the answer gives them.
+OUT_OF_TIME = "out of time"
+REFUSED = "refused"
+READ_FAILED = "read failed"
+_NOT_CHECKED_WARNING = (
+    "Not checked, because {why}, so whether a rule from the version this process launched with "
+    "can still reassign this task is not known."
+)
+_NOT_CHECKED = {
+    OUT_OF_TIME: (
+        _NOT_CHECKED_WARNING.format(why="this call ran out of time"),
+        "The time for this call ran out before every open task's process was checked for old "
+        "assignment rules; those tasks say not checked.",
+    ),
+    REFUSED: (
+        _NOT_CHECKED_WARNING.format(
+            why="Tallyfy did not let this account read this process's rules or its rule checks"
+        ) + " Asking again gives the same answer.",
+        "Tallyfy did not let this account read the rules or the rule checks of some processes "
+        "listed; those tasks say not checked, and asking again gives the same answer.",
+    ),
+    READ_FAILED: (
+        _NOT_CHECKED_WARNING.format(why="this process's rules or its rule checks could not be read"),
+        "The rules or the rule checks of some processes listed could not be read; those tasks "
+        "say not checked.",
+    ),
+}
+
+
+def _why_not_read(process_id: str, exc: TallyfyError) -> str:
+    logger.info("Could not read the rules of %s: %s", process_id, exc)
+    refused = getattr(exc, "status_code", None) == 403 and not _is_login_problem_403(exc)
+    return REFUSED if refused else READ_FAILED
+
+
 def _open_task_entry(process: Dict[str, Any], task: Dict[str, Any],
-                     check: Optional[Dict[str, Any]], names: _Names) -> Dict[str, Any]:
+                     check: Dict[str, Any], names: _Names) -> Dict[str, Any]:
     entry: Dict[str, Any] = {
         "process_id": process["id"],
         "process_name": _clean_name(process.get("name")),
@@ -1493,12 +1759,9 @@ def _open_task_entry(process: Dict[str, Any], task: Dict[str, Any],
     }
     if task.get("deadline"):
         entry["deadline"] = task.get("deadline")
-    if check is None:
+    if "not_checked" in check:
         entry["may_be_reassigned_by_old_rule"] = None
-        entry["warning"] = (
-            "Not checked in this call, so whether a rule from the version this "
-            "process launched with can still reassign this task is not known."
-        )
+        entry["warning"], _limit = _NOT_CHECKED[check["not_checked"]]
         return entry
     entry["launched_from_older_version"] = check["older_version"]
     pending = check["pending"]
@@ -1508,11 +1771,13 @@ def _open_task_entry(process: Dict[str, Any], task: Dict[str, Any],
         entry["warning"] = _rule_warning(
             [r.get("name") or r["automation_id"] for r in pending],
             _rule_effects(pending, names) or ["change the assignees"],
+            check["may_have_fired"],
         )
     if check.get("feed_incomplete"):
         entry["rule_check_note"] = (
             "Only the newest part of this process's activity was read, so a rule "
-            "shown as not fired may have fired earlier."
+            f"{'listed here' if check['may_have_fired'] else 'shown as not fired'} may have "
+            "fired earlier."
         )
     return entry
 
@@ -1520,8 +1785,11 @@ def _open_task_entry(process: Dict[str, Any], task: Dict[str, Any],
 def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: List[dict], *,
                             processes_complete: bool, processes_total: Optional[int],
                             rule_checks: Dict[str, Dict[str, Any]], names: _Names,
-                            checks_stopped: bool, offset: int = 0) -> Dict[str, Any]:
+                            offset: int = 0) -> Dict[str, Any]:
     """Assemble the answer for one page of open tasks, starting at ``offset``.
+
+    ``rule_checks`` holds what was found for each process on the page, or, under
+    ``not_checked``, why nothing was.
 
     The counts in ``summary`` cover every process read. ``open_tasks`` holds at
     most ``OPEN_TASKS_PAGE_SIZE`` tasks, fewer when they do not fit the 25,000
@@ -1548,9 +1816,9 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
 
     pairs = _open_tasks_in_order(processes)
     total = len(pairs)
+    page = _page_of(pairs, offset)
     entries = [
-        _open_task_entry(process, task, rule_checks.get(process["id"]), names)
-        for process, task in _page_of(pairs, offset)
+        _open_task_entry(process, task, rule_checks[process["id"]], names) for process, task in page
     ]
 
     def assemble(count: int) -> Dict[str, Any]:
@@ -1581,11 +1849,8 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
                 f"Only the newest {PAGE_SIZE * MAX_RUN_PAGES} running processes were read"
                 + (", and there are more." if processes_total is None else f", of {processes_total}.")
             )
-        if checks_stopped:
-            limits.append(
-                "The time for this call ran out before every open task's process was "
-                "checked for old assignment rules; those tasks say not checked."
-            )
+        reasons = {rule_checks[process["id"]].get("not_checked") for process, _task in page[:count]}
+        limits += [limit for reason, (_warning, limit) in _NOT_CHECKED.items() if reason in reasons]
         if not names.complete:
             limits.append(
                 "Some people are shown by id only, because not every name was read."
@@ -1619,7 +1884,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
     template = read_template_with_steps(sdk, org_id, template_id)
     step = next((s for s in template["steps"] if s.get("id") == step_id), None)
     if step is None:
-        raise ToolError(
+        raise Refusal(
             f"Step {step_id} is not a step of the template {_quoted(template.get('title'))}. "
             "get_template_steps lists its steps and their ids."
         )
@@ -1630,7 +1895,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
 
     pairs = _open_tasks_in_order(processes)
     if offset and offset >= len(pairs):
-        raise ToolError(
+        raise Refusal(
             f"offset={offset} is past the end: this step has {len(pairs)} open tasks "
             f"now, so the largest offset is {max(len(pairs) - 1, 0)}. offset=0 lists "
             "them from the start."
@@ -1641,19 +1906,22 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
         if all(p["id"] != process["id"] for p in page_processes):
             page_processes.append(process)
 
-    rule_checks: Dict[str, Dict[str, Any]] = {}
+    # A process keeps this reason until it is read, also when the loop never reaches it.
+    rule_checks: Dict[str, Dict[str, Any]] = {
+        process["id"]: {"not_checked": OUT_OF_TIME} for process in page_processes
+    }
     state: Dict[str, Any] = {}
-    checks_stopped = False
+    gets_every_check: Optional[bool] = None  # read once, when the first answer depends on it
     for process in page_processes:
         if time.monotonic() >= deadline:
-            checks_stopped = True
             break
         try:
             version = read_launched_version(sdk, org_id, process["id"])
         except TallyfyError as exc:
-            logger.info("Could not read the launched version of %s: %s", process["id"], exc)
+            rule_checks[process["id"]] = {"not_checked": _why_not_read(process["id"], exc)}
             continue
         if version is None:
+            rule_checks[process["id"]] = {"not_checked": READ_FAILED}
             continue
         rules = _assignment_rules_for_step(version, step_id)
         executed: Set[str] = set()
@@ -1667,21 +1935,24 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
                 # A feed cut short by the clock cannot say which rules have not
                 # fired, so this process is left not checked, like the ones the
                 # loop never reaches (tallyfy/mcp#1520).
-                checks_stopped = True
                 break
             except TallyfyError as exc:
-                logger.info("Could not read the rule checks of %s: %s", process["id"], exc)
+                rule_checks[process["id"]] = {"not_checked": _why_not_read(process["id"], exc)}
                 continue
         older = bool(version.get("archived_at")) or (
             bool(version.get("last_updated")) and bool(template.get("last_updated"))
             and version.get("last_updated") != template.get("last_updated")
         )
+        pending = [
+            _describe_rule(rule, version, template["steps"]) for rule in rules
+            if rule["automation"]["id"] not in executed
+        ]
+        if pending and gets_every_check is None:
+            gets_every_check = _gets_every_check(sdk, org_id)
         rule_checks[process["id"]] = {
             "older_version": older,
-            "pending": [
-                _describe_rule(rule, version, template["steps"]) for rule in rules
-                if rule["automation"]["id"] not in executed
-            ],
+            "pending": pending,
+            "may_have_fired": bool(pending) and not gets_every_check,
             "feed_incomplete": bool(rules) and not feed_complete,
         }
 
@@ -1694,7 +1965,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
     for _process, task in page:
         names.collect(_buckets(task.get("owners")), wanted_users, wanted_groups)
     for check in rule_checks.values():
-        for rule in check["pending"]:
+        for rule in check.get("pending", []):
             for action in rule["actions"]:
                 names.collect(action["assignees"], wanted_users, wanted_groups)
     names.read(sdk, org_id, wanted_users, wanted_groups, deadline)
@@ -1702,8 +1973,7 @@ def find_open_tasks(sdk, org_id: str, template_id: str, step_id: str,
     return build_open_tasks_answer(
         template, step_id, processes,
         processes_complete=complete, processes_total=total,
-        rule_checks=rule_checks, names=names, checks_stopped=checks_stopped,
-        offset=offset,
+        rule_checks=rule_checks, names=names, offset=offset,
     )
 
 
@@ -1723,9 +1993,10 @@ def register_automation_history_tools(mcp):
             "one task in that process, which narrows the answer to that step.\n\n"
             "The rules come from the template version the process launched from, "
             "which can differ from the template as it is today; 'launched_from' names "
-            "that version. For each rule it returns the latest recorded check: when it "
+            "that version. For each rule it returns the latest check: when it "
             "ran, whether it executed, each condition with the value the rule expects "
-            "and whether it was met, and the actions it took.\n\n"
+            "and whether it was met, and the actions it took, undid or left alone. "
+            "'last_fired_at' says when a rule fired whose latest check did not.\n\n"
             "With 'task_id' the result also holds the task's status, every rule whose "
             "actions target that step, and 'reason', one paragraph built only from "
             "those rules and records. A step that a show rule targets is hidden when "
@@ -1733,6 +2004,9 @@ def register_automation_history_tools(mcp):
             "that hide leaves no record, so 'hidden_at_launch' states it from the "
             "template version. When no rule targets the step, 'evaluation' reads "
             "'no evaluation recorded' and 'reason' is null.\n\n"
+            "Tallyfy leaves out a check about a task the account may not see, so 'no evaluation "
+            "that this account may see' does not mean that no rule was checked. 'limits' says what "
+            "else was not read.\n\n"
             "The record holds the expected value and met or not, never the value "
             "actually read. For a kick-off field, 'current_answer' is the answer as it "
             "reads now, which may have changed since the check, and "
@@ -1809,9 +2083,11 @@ def register_automation_history_tools(mcp):
             "task, 'old_assignment_rules' lists the assignment rules of its launched version "
             "that target this step and have not fired there, and "
             "'may_be_reassigned_by_old_rule' is true when there is one, false when there is "
-            "none, and null when this call ran out of time to check; 'warning' says it in a "
-            "sentence. 'assignment_rules_now' holds the template's current assignment rules "
-            "for the step, with the people they name.\n\n"
+            "none, and null when it was not checked, because time ran out or the process's rules "
+            "could not be read; 'warning' says it in a "
+            "sentence. Only an administrator gets every rule check, so for others a listed rule "
+            "may have fired already. 'assignment_rules_now' holds the template's current "
+            "assignment rules for the step, with the people they name.\n\n"
             f"At most {OPEN_TASKS_PAGE_SIZE} open tasks are listed per call, ordered by "
             "process name. "
             "'summary.open_tasks' counts all of them and 'summary.open_tasks_returned' the "
@@ -1856,7 +2132,7 @@ def register_automation_history_tools(mcp):
             when a cap was hit or the list was cut, limits.
         """
         if offset < 0:
-            raise ToolError(f"offset must be 0 or more, got {offset}.")
+            raise Refusal(f"offset must be 0 or more, got {offset}.")
         started = time.monotonic()
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
