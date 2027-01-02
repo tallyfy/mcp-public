@@ -695,9 +695,8 @@ def simulate(
                     reopen(target)
                     changed = True
             elif action.acts_outside_the_steps:
-                # An emit_webhook, or an escalation comment that emails people
-                # (tallyfy/mcp#1740), has a side effect this engine cannot see,
-                # so it is never `no_effect` (spec check 2).
+                # It has an effect this engine cannot see, so it is never
+                # `no_effect` (spec check 2).
                 changed = True
             result.applications.append(
                 Application(

@@ -21,6 +21,17 @@ from constants import MCP_ALLOWED_HOSTS
 from routes.health import _environment_label
 from routes.page_look import LOGO_SVG, font_links, page_style
 
+# The robots that draw the picture of a shared link may read the pages, because
+# one that obeys robots.txt can show no picture of a page it may not read (#1873).
+# Search engines and all other robots stay out.
+LINK_PREVIEW_ROBOTS = (
+    "Discordbot", "facebookexternalhit", "LinkedInBot", "Slackbot", "Slackbot-LinkExpanding", "TelegramBot",
+    "Twitterbot", "WhatsApp",
+)
+ROBOTS_TXT = "\n".join(
+    [*(f"User-agent: {robot}" for robot in LINK_PREVIEW_ROBOTS), "Allow: /", "", "User-agent: *", "Disallow: /", ""]
+)
+
 
 def register_landing_routes(mcp):
     """Register the public landing page route with the MCP server."""
@@ -289,7 +300,7 @@ _LANDING_HTML = """<!DOCTYPE html>
     <meta name="description" content="Run your operations from your AI assistant. The Tallyfy MCP server exposes {TOOL_COUNT} tools for workflow automation across Claude, ChatGPT, Cursor, and more.">
     <meta property="og:title" content="Tallyfy MCP Server">
     <meta property="og:description" content="Workflow automation for AI assistants. Connect Tallyfy to Claude, ChatGPT, Cursor, and any MCP-compatible client.">
-    <meta property="og:image" content="https://tallyfy.com/brand/v1/tallyfy-card-default-v1.png">
+    <meta property="og:image" content="https://tallyfy.com/brand/v2/tallyfy-card-default-v2.png">
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}">
     <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-favicon-v1.ico" sizes="32x32">
@@ -627,7 +638,7 @@ _TOOLS_HTML = """<!DOCTYPE html>
     <meta name="description" content="Every tool the Tallyfy MCP server exposes to an AI assistant, grouped by category. Generated from the running server.">
     <meta property="og:title" content="Tallyfy MCP Server: the full tool list">
     <meta property="og:description" content="Every tool the Tallyfy MCP server exposes to an AI assistant, grouped by category.">
-    <meta property="og:image" content="https://tallyfy.com/brand/v1/tallyfy-card-default-v1.png">
+    <meta property="og:image" content="https://tallyfy.com/brand/v2/tallyfy-card-default-v2.png">
     <meta property="og:type" content="website">
     <meta property="og:url" content="{MCP_ENDPOINT}tools">
     <link rel="icon" href="https://tallyfy.com/brand/v1/tallyfy-favicon-v1.ico" sizes="32x32">

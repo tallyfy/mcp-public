@@ -66,18 +66,22 @@ from utils.fastmcp_types import (
 from utils.field_value_encoding import coerce_field_values_safely
 from utils.guest_assignment import normalize_guest_emails
 from utils.pagination import fetch_single_page
-from utils.query_engine import member_id
+from utils.query_engine import engine_or_classic, member_id
 from utils.query_lists import (
     GUEST_TASK_COLUMNS,
+    MY_TASK_COLUMNS,
+    USER_TASK_COLUMNS,
     ambiguous_name,
     cursor_refused,
     find_groups,
     find_members,
     guest_task_row,
     guest_task_sort,
-    guest_tasks_filter,
+    is_member,
+    member_tasks,
     one_member,
     query_listing,
+    task_status_filter,
     tasks_of_guest,
 )
 from utils.sdk_client import TallyfySDK
@@ -509,11 +513,11 @@ def _fanout_result(tasks: List[Any], parsed_deadline: str, effective_timezone: O
     `respondWithItem`), so the caller cannot see, count or verify the fan-out
     from the response alone. Verified live 2026-08-06: a three-assignee create
     returned a single task while the run held three. SDK 4.0's
-    `create_task_for_each_assignee` reads the new process's tasks back, page by
-    page at 100 a page (api-v2 defaults the listing to 10, TasksController.php:769,
-    which once reported `task_count: 10` for a 12-assignee fan-out), and
-    returns all of them, or raises `TallyfyCreatedButUnreadError` when they
-    cannot be read (tallyfy/sdk#170).
+    `create_task_for_each_assignee` reads the new process back with its tasks,
+    in one call since SDK 4.6.0, and returns all of them, or raises
+    `TallyfyCreatedButUnreadError` when they cannot all be read
+    (tallyfy/sdk#170). Our own read once took the default page of 10 and
+    reported `task_count: 10` for a 12-assignee fan-out.
 
     The answer carries no "data" key, so `compact_result`
     falls through to its "cannot auto-compact" arm and returns the payload
@@ -790,7 +794,7 @@ def _first_names(api_key: str, org_id: str) -> Dict[int, str]:
     "Mary Ann" can be the first name of Mary Ann Lee, and then "Mary" is not.
     """
     with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-        # Not query_users: its rows have the whole name and no first name of its own.
+        # Not query_users yet: its rows have a first name only since SDK 4.6.0 (#1929).
         users = sdk.users.get_organization_users_list(org_id).data
     return {u.id: (u.first_name or "").lower() for u in users}
 
@@ -1099,6 +1103,8 @@ USE THIS TOOL when user asks:
 
 This tool returns task data including task IDs, run_ids (process IDs), titles, deadlines, and status.
 Use the returned data to answer follow-up questions about "those tasks" without making additional tool calls.
+For what else a task holds, such as its text, its form fields or who completed it, use
+get_task(task_id=..., run_id=...), or get_standalone_task(task_id=...) when it has no run_id.
 
 IMPORTANT: Tallyfy has no urgency or priority field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
@@ -1112,8 +1118,8 @@ means. Pass status="all" for every task, or a filter such as "complete",
 "not-started", "in-progress" or "overdue". Completed tasks are filtered with
 "complete". "auto-skipped" cannot be used as a filter.
 
-PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. to retrieve subsequent pages.
-meta.total_pages shows how many pages exist. meta.total shows the real count.""",
+PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor as 'cursor', leave 'page_offset' out and keep the other arguments. page=N opens page 1 to 101. A page far down the list takes longer that way, so narrow a long list with 'status'. When an answer has no next_cursor and meta.total_pages shows more pages, use page=2, page=3, etc.
+meta.total shows the real count. It and meta.total_pages are null when Tallyfy could not count.""",
         tags={"tasks", "workflow", "read-only", "user"},
         annotations=ToolAnnotations(
             title="Get my tasks",
@@ -1130,6 +1136,7 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
         page: PageNumber = 1,
         page_offset: PageOffset = 0,
         status: OptionalString = "active",
+        cursor: PageCursor = None,
     ) -> ToolResult:
         """
         Get tasks assigned to the current user in the organization.
@@ -1153,6 +1160,7 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
                 every task, or a filter such as not-started, in-progress,
                 complete or overdue. Unknown values are refused, because the
                 API would silently ignore them (#1287).
+            cursor: meta.next_cursor of the answer before, in place of page and page_offset.
 
         Returns:
             Dict with 'data' (list of tasks) and 'meta' (pagination info).
@@ -1160,15 +1168,21 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
         status = _normalize_task_status_filter(status) or "active"
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            # Not query_tasks: its `assignees eq me` leaves out the tasks that reach
-            # the member through a group (tallyfy/api-v2#11367, tallyfy/mcp#1665).
-            content = fetch_single_page(
+            tasks = member_tasks(
+                sdk, org_id, member="me", columns=MY_TASK_COLUMNS,
+                status=status, sort_by=None, page=page, page_offset=page_offset, cursor=cursor,
+            )
+            # The classic list stays: it answers when the query engine cannot.
+            classic = partial(
+                fetch_single_page,
                 sdk.tasks.get_my_tasks, org_id,
                 page=page, page_offset=page_offset or 0,
                 status=status,
                 compact_fields=["step", "run", "taskdata"],
             )
-            return ToolResult(content=content, structured_content=None)
+            return ToolResult(
+                content=engine_or_classic("get_my_tasks", tasks, classic), structured_content=None
+            )
 
     @mcp.tool(
         name="get_user_tasks",
@@ -1177,7 +1191,7 @@ meta.total_pages shows how many pages exist. meta.total shows the real count."""
 IDENTIFICATION: Provide one of user_id, user_name, or user_email.
 
 CORRECT usage:
-- get_user_tasks(user_id=12345): fastest, no lookup needed
+- get_user_tasks(user_id=12345): the member's number
 - get_user_tasks(user_name="Zurly Venom"): resolves name to ID automatically.
   A name several members share is refused, because the wrong person's tasks look like
   a right answer. The refusal lists the members and says who is disabled
@@ -1192,6 +1206,9 @@ get_guest_tasks(guest_email="...") or get_guest_tasks(guest_id="...") instead.
 For the current user's tasks, get_my_tasks() is simpler (no user_id needed) and
 also accepts status="all"/"complete"/etc.
 
+For what else a task holds, such as its text, its form fields or who completed it, use
+get_task(task_id=..., run_id=...), or get_standalone_task(task_id=...) when it has no run_id.
+
 IMPORTANT: Tallyfy has no "urgent" or "priority" field. No task ever carries
 status="overdue" or status="hasproblem"; those are query-side filter values only.
 A task's status is one of: not-started, in-progress, auto-skipped, completed.
@@ -1199,7 +1216,7 @@ For problem tasks read the problem field. For overdue tasks pass status="overdue
 status="stalled" for those in a process that has gone quiet. In a list you already have, a
 task is overdue when its deadline has passed and its status is not-started or in-progress.
 
-PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.total_pages shows total page count.""",
+PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor as 'cursor', leave 'page_offset' out and keep the other arguments. page=N opens page 1 to 101. A page far down the list takes longer that way, so narrow a long list with 'status'. When an answer has no next_cursor and meta.total_pages shows more pages, use page=2, page=3, etc.""",
         tags={"tasks", "workflow", "read-only", "user"},
         annotations=ToolAnnotations(
             title="Get user tasks",
@@ -1220,6 +1237,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
         status: OptionalString = "all",
         page: PageNumber = 1,
         page_offset: PageOffset = 0,
+        cursor: PageCursor = None,
     ) -> ToolResult:
         """
         Get tasks assigned to the given user in the organization.
@@ -1231,6 +1249,7 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
             sort_by: Sort order for tasks, e.g. "newest" (default: "newest")
             status: Filter by status, e.g. "all", "active", "complete" (default: "all")
             page: Page number to fetch (1-based, default: 1).
+            cursor: meta.next_cursor of the answer before, in place of page and page_offset.
 
         Returns:
             Dict with 'data' (list of tasks) and 'meta' (pagination info).
@@ -1255,15 +1274,31 @@ PAGINATION: Returns 20 tasks per page. Use page=2, page=3, etc. for more. meta.t
             resolved_user_id = resolve_user_ids(api_key, org_id, names, emails, pass_over_disabled=False)[0]
 
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:
-            # Not query_tasks, for the reason in get_my_tasks.
-            content = fetch_single_page(
+            tasks = member_tasks(
+                sdk, org_id, member=f"user:{resolved_user_id}", columns=USER_TASK_COLUMNS,
+                status=status, sort_by=sort_by, page=page, page_offset=page_offset, cursor=cursor,
+            )
+            # The classic list stays: it answers when the query engine cannot, for a sort the
+            # engine does not have, and with "not found" for a number that is no member's.
+            classic = partial(
+                fetch_single_page,
                 sdk.tasks.get_user_tasks, org_id, resolved_user_id,
                 page=page, page_offset=page_offset or 0,
                 compact_fields=["step", "run", "taskdata"],
                 sort_by=sort_by,
                 status=status,
             )
-            return ToolResult(content=content, structured_content=None)
+
+            def tasks_of_a_member() -> Dict[str, Any]:
+                # A name or an email was looked up above, and a cursor comes from an answer about
+                # this member. So only a number is left to check.
+                if tasks is None or not (cursor or user_id is None or is_member(sdk, org_id, user_id)):
+                    return classic()
+                return tasks()
+
+            return ToolResult(
+                content=engine_or_classic("get_user_tasks", tasks_of_a_member, classic), structured_content=None
+            )
 
     @mcp.tool(
         name="get_tasks_for_process",
@@ -2487,7 +2522,8 @@ PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor a
                         f"status=stalled is not available for the guest '{guest_email}'. It is read from the "
                         "guest's own page, and Tallyfy does not open that page for you. Use another status."
                     )
-                # Not query_guest_tasks: the engine has no filter for "stalled".
+                # Not query_guest_tasks: an API without the "stalled" state refuses the
+                # query, and this tool has no fallback.
                 content = fetch_single_page(
                     sdk.users.get_guest_tasks, org_id, guest_id,
                     page=page, page_offset=page_offset or 0,
@@ -2497,7 +2533,7 @@ PAGINATION: Returns 20 tasks per page. For the next page pass meta.next_cursor a
                 )
             else:
                 query = partial(sdk.query_guest_tasks, org_id, guest_id)
-                filter_ = guest_tasks_filter(status)
+                filter_ = task_status_filter(status)
                 if guest and guest_id is None:
                     # No code for the guest's own page, so the organization's tasks assigned to them.
                     query = partial(sdk.query_tasks, org_id)

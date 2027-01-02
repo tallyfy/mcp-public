@@ -28,7 +28,8 @@ Expected mapping shape (the host/agent produces this from the document):
   "automations": [ {automated_alias, conditions:[{on,type,operation,statement,logic}],
                     then_actions:[{action_type,action_verb,target,
                                    deadline?, assignees?, actionable_id?,
-                                   actionable_type?, webhook_url?, alias_name?,
+                                   actionable_type?, target_field_id?,
+                                   webhook_url?, alias_name?,
                                    comment_content?}]} ]
 }
 
@@ -138,6 +139,8 @@ ACTION_VERBS_BY_TYPE = {
     "webhook": ["emit_webhook"],
     # tallyfy/mcp#1740, the api-v2 side is tallyfy/api-v2#11737.
     "escalation": ["raise_escalation"],
+    # tallyfy/mcp#574, the api-v2 side is tallyfy/api-v2#9423.
+    "field_requirement": ["set_required", "set_not_required"],
 }
 # Derived, never hand-maintained, so the flat sets cannot drift from the pairs.
 ACTION_TYPES = set(ACTION_VERBS_BY_TYPE)
@@ -431,6 +434,27 @@ def _actionable_type_of(act: Dict[str, Any]) -> Any:
     return ACTIONABLE_TYPE_MAP.get(str(raw).strip().lower(), raw)
 
 
+# ---------------------------------------------------------------------------
+# The field_requirement action (tallyfy/mcp#574, tallyfy/api-v2#9423)
+# ---------------------------------------------------------------------------
+# While the rule's conditions hold, one form field of the target step is required
+# (set_required) or not required (set_not_required). api-v2 works that out each time
+# the task is read or completed, from the answers of that moment, so it ends by itself
+# when they change. When two rules disagree on a field, set_required wins
+# (FieldRequirementEvaluator). The field must be on the target step: a kickoff field or
+# a field of another step is a 422
+# (AutomatedActionRequest::validateFieldRequirementAction).
+
+def required_field_of(act: Dict[str, Any]) -> Any:
+    """The form field that a field_requirement action is about.
+
+    api-v2 reads target_field_id. It answers with the same id in actionable_id, so a
+    rule from analyze_template_automations names its field twice, and one that is
+    sent back may have kept only the second name. target_field_id wins, as in api-v2.
+    """
+    return act.get("target_field_id") or _actionable_id_of(act)
+
+
 def _has_assignees(act: Dict[str, Any]) -> bool:
     """True when the action supplies somebody api-v2 will actually accept.
 
@@ -664,6 +688,13 @@ class _BuildReader:
         # or an object can reach this lookup in a valid mapping.
         return self.fields[alias] if _known(alias, self.fields) else f"field '{alias}'"
 
+    def _own_field(self, sid: Any, alias: Any) -> str:
+        """A form field of this step. Two steps can use one alias, and `fields` keeps the last."""
+        for f in self.by_id[sid].get("form_fields") or []:
+            if isinstance(f, dict) and f.get("alias") == alias:
+                return f"field '{f.get('label') or alias}'"
+        return f"field '{alias}'"
+
     # -- who gets the step at launch -------------------------------------
 
     def goes_to(self, step: Dict[str, Any]) -> Dict[str, Any]:
@@ -823,6 +854,11 @@ class _BuildReader:
                 f"step's task that mentions {self._people(act)}, which emails them. "
                 f"It does not block the task or change the process status, and "
                 f"it posts nothing once the task is completed."
+            )
+        elif at == "field_requirement":
+            says = (
+                f"{self._own_field(target, required_field_of(act))} on this step is "
+                f"{'required' if av == 'set_required' else 'not required'} as long as {when}."
             )
         else:
             says = f"Sends a webhook to {act.get('webhook_url')} when {when}."
@@ -1057,6 +1093,30 @@ def _field_reference_problem(
     return None
 
 
+def _field_requirement_problem(
+    alias: Any, act: Dict[str, Any], kickoff_fields: Any, fields_on: Dict[Any, list],
+) -> str | None:
+    """What is wrong with the field a field_requirement action names, or None.
+
+    ``fields_on`` has the aliases of the form fields of each step.
+    """
+    field_id, target = required_field_of(act), act.get("target")
+    if _known(target, fields_on) and _known(field_id, fields_on[target]):
+        return None
+    needs = (
+        f"automation '{alias}': a field_requirement action needs target_field_id, the "
+        f"alias of a form field on its target step"
+    )
+    if _blank(field_id):
+        return f"{needs} (api-v2: Target field is required for field requirement actions.)"
+    if _known(field_id, kickoff_fields):
+        return f"{needs} - '{field_id}' is a kickoff field, which no rule can make required"
+    return (
+        f"{needs} - '{field_id}' is not on step '{target}' (api-v2: The target field "
+        f"must belong to the target step.)"
+    )
+
+
 def validate_mapping(mapping: Dict[str, Any]) -> Dict[str, Any]:
     """Validate a draft template mapping.
 
@@ -1079,6 +1139,7 @@ def validate_mapping(mapping: Dict[str, Any]) -> Dict[str, Any]:
     # alias -> field, kept apart because an action names one kind or the other.
     kickoff_fields: Dict[str, Dict[str, Any]] = {}
     step_fields: Dict[str, Dict[str, Any]] = {}
+    fields_on: Dict[Any, list] = {}
 
     def _check_field(f: Dict[str, Any], where: str, kind: Dict[str, Dict[str, Any]]) -> None:
         ft = f.get("field_type")
@@ -1105,7 +1166,9 @@ def validate_mapping(mapping: Dict[str, Any]) -> Dict[str, Any]:
         # else is sent as written, so it must be whole (#3655).
         if s.get("deadline") is not None:
             errors.extend(_step_deadline_problems(sid, s["deadline"]))
-        for f in s.get("form_fields", []) or []:
+        fields = s.get("form_fields", []) or []
+        fields_on[sid] = [f.get("alias") for f in fields if f.get("alias")]
+        for f in fields:
             _check_field(f, f"step {sid}", step_fields)
 
     # deadline.step cross-refs (resolved after all step ids are known)
@@ -1196,6 +1259,11 @@ def validate_mapping(mapping: Dict[str, Any]) -> Dict[str, Any]:
                     f"automation '{alias}': escalation action {problem}"
                     for problem in escalation_problems(act)
                 )
+
+            if at == "field_requirement":
+                problem = _field_requirement_problem(alias, act, kickoff_fields, fields_on)
+                if problem:
+                    errors.append(problem)
 
             if at == "assignment" and av != "clear_assignees":
                 # DoableActionValidator.php:49-58 skips this when the action reads
@@ -1328,38 +1396,37 @@ def register_template_mapping_validation_tools(mcp):
         description="""Validate a DRAFT Tallyfy template mapping before building it.
 
 USE THIS after turning a flowchart, SOP or diagram into a draft template, and
-BEFORE create_template + add_step_to_template + add_form_field_to_step +
-create_automation_rule. It checks each step_type, field_type, deadline and
-automation against Tallyfy's allowed values, and that every step or field an
-automation names is in the mapping. No AI, no network. Pass the full mapping.
+BEFORE create_template and the other build tools. It checks each step_type,
+field_type, deadline and automation against Tallyfy's allowed values, and that
+every step or field an automation names is in the mapping. Pass the full mapping.
 
 mapping shape:
 {"title","summary","kickoff_form":[{alias,label,field_type,required,...}],
  "steps":[{temp_id,position,title,step_type,assignees,groups,guests,assign_run_starter,deadline,form_fields}],
  "automations":[{automated_alias,conditions:[{on,type:'step'|'field',operation,statement,logic}],
   then_actions:[{action_type,action_verb,target,deadline,assignees,
-  webhook_url,alias_name,comment_content}]}]}
+  webhook_url,alias_name,comment_content,target_field_id}]}]}
 
 action_type CONSTRAINS action_verb:
   visibility -> show|hide  deadline -> deadline  status -> reopen
   webhook -> emit_webhook  assignment -> assign|assign_only|unassign|clear_assignees
-  escalation -> raise_escalation
+  escalation -> raise_escalation  field_requirement -> set_required|set_not_required
 webhook also needs webhook_url AND alias_name; assignment other than
 clear_assignees needs assignees {users,guests,groups} or an assignees_form
 field (actionable_id = its alias, actionable_type kickoff|field); escalation
-needs assignees {users,groups}, no guests, and comment_content. Each
-condition after the first needs logic and|or.
+needs assignees {users,groups}, no guests, and comment_content;
+field_requirement needs target_field_id, the alias of a field on its target
+step. Each condition after the first needs logic and|or.
 
-The two deadline vocabularies DIFFER and are checked separately:
+The two deadlines DIFFER:
   steps[].deadline: value, unit, option and step all required; unit
-    minutes|hours|days|weeks|months, singular such as 'day' also accepted;
-    option from|prior_to
+    minutes|hours|days|weeks|months, or singular; option from|prior_to
   then_actions[].deadline: unit plural only; option before|from
 
 Returns {valid, errors, warnings, summary, build}. build, only when valid: each
-step in order as it will be built, who gets it and when it is due at launch with
-Tallyfy's defaults filled in, and each rule that changes it later. Write the
-proposal and the confirmation from build.""",
+step in order as built, who gets it and when it is due at launch, Tallyfy's
+defaults filled in, and each rule that changes it later. Write the proposal and
+the confirmation from build.""",
         tags={"templates", "import", "validation", "process-document", "read-only"},
         annotations=ToolAnnotations(
             title="Validate a draft template mapping",

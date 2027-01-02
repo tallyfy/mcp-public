@@ -362,9 +362,7 @@ def check_inert_rule(
             continue
         truncated = any(e.truncated for e in walks)
         too_late = any(rule.id in e.found_completed for e in walks)
-        # An emit_webhook, or an escalation comment that emails people
-        # (tallyfy/mcp#1740), has a side effect this engine cannot see, so a
-        # rule carrying one is never `no_effect`.
+        # A rule with an effect this engine cannot see is never `no_effect`.
         if any(a.acts_outside_the_steps for a in rule.actions):
             continue
         if truncated:

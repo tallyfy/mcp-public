@@ -141,9 +141,9 @@ def _members_page(sdk, org_id: str, **asked: Any) -> Any:
     The API sends the logo, every member id and every guest email of a group too, once for
     each member of the page. get_group returns those.
     """
-    # Not query_users: its rows have no phone, timezone or job description
-    # (tallyfy/api-v2#13536). A standard or light member can read a colleague's
-    # only here, because get_user refuses them.
+    # Not query_users yet: its rows have a phone, timezone and job description only
+    # since SDK 4.6.0 (#1929). A standard or light member can read a colleague's
+    # only in a list, because get_user refuses them.
     found = sdk.users.get_organization_users(org_id, **asked)
     for member in found.data:
         member.groups = [{"id": group.id, "name": group.name} for group in member.groups or []]

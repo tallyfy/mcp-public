@@ -28,9 +28,11 @@ from tools.template_mapping_validation import (
     ACTIONABLE_ID_ALIASES,
     ACTIONABLE_TYPE_MAP,
     ASSIGNMENT_ACTIONABLE_TYPES,
+    _actionable_type_of,
     _has_assignees,
     escalation_problems,
     is_member_id,
+    required_field_of,
 )
 from utils.auth_context import TALLYFY_API_BASE_URL, get_authenticated_credentials
 from utils.authoring_payloads import (
@@ -227,8 +229,8 @@ def register_automation_tools(mcp):
     }
 
     # Map LLM-guessed action_type to API-expected values.
-    # API validates: 'required|in:visibility,deadline,assignment,status,webhook'
-    # plus 'escalation' once tallyfy/api-v2#11737 ships (tallyfy/mcp#1740).
+    # API validates: DoableAction::$actions_types, which are the keys of
+    # _ACTION_VERBS_BY_TYPE below.
     _ACTION_TYPE_MAP = {
         "escalate": "escalation",
         "raise_escalation": "escalation",
@@ -244,6 +246,11 @@ def register_automation_tools(mcp):
         "set_deadline": "deadline",
         "emit_webhook": "webhook",
         "send_webhook": "webhook",
+        "required": "field_requirement",
+        "make_required": "field_requirement",
+        "field_required": "field_requirement",
+        "set_required": "field_requirement",
+        "set_not_required": "field_requirement",
     }
 
     # Shorthands an LLM reaches for that Tallyfy has no action for. These were
@@ -266,9 +273,8 @@ def register_automation_tools(mcp):
     }
 
     # Map LLM-guessed action_verb to API-expected values.
-    # API validates: 'required|in:show,hide,deadline,assign,assign_only,
-    #   clear_assignees,unassign,reopen,emit_webhook' plus 'raise_escalation'
-    #   once tallyfy/api-v2#11737 ships (tallyfy/mcp#1740).
+    # API validates: DoableAction::$actions_verbs, which are the values of
+    # _ACTION_VERBS_BY_TYPE below.
     _ACTION_VERB_MAP = {
         "escalate": "raise_escalation",
         "escalation": "raise_escalation",
@@ -281,6 +287,12 @@ def register_automation_tools(mcp):
         "webhook": "emit_webhook",
         "send_webhook": "emit_webhook",
         "set_deadline": "deadline",
+        "require": "set_required",
+        "required": "set_required",
+        "make_required": "set_required",
+        "optional": "set_not_required",
+        "make_optional": "set_not_required",
+        "not_required": "set_not_required",
     }
 
     # action_type constrains action_verb — the two are NOT independent. Mirrors
@@ -295,6 +307,7 @@ def register_automation_tools(mcp):
         "assignment": ["assign", "assign_only", "clear_assignees", "unassign"],
         "webhook": ["emit_webhook"],
         "escalation": ["raise_escalation"],
+        "field_requirement": ["set_required", "set_not_required"],
     }
 
     # Types with exactly one legal verb — safe to infer when the caller omits it.
@@ -465,6 +478,25 @@ def register_automation_tools(mcp):
                 "validated as an email."
             )
 
+    def _normalize_field_requirement(act: dict) -> None:
+        """Put the field under target_field_id, the one key api-v2 reads for this action.
+
+        A stored rule that is sent back names it in actionable_id (required_field_of).
+        api-v2 writes that key itself, so it is not sent.
+        """
+        if act.get("action_type") != "field_requirement":
+            return
+        field_id, kind = required_field_of(act), _actionable_type_of(act)
+        for key in ("actionable_id", "actionable_type", *_ACTIONABLE_ID_ALIASES):
+            act.pop(key, None)
+        if kind not in (None, "Capture") or not _is_object_id(field_id):
+            raise Refusal(
+                "a field_requirement action needs target_field_id: the 32-character hex "
+                "id of a form field on the step in target_step_id, never of a kickoff "
+                f"field or a step - got {field_id!r}."
+            )
+        act["target_field_id"] = field_id
+
     def _validate_assignment(act: dict) -> None:
         """An assignment must say WHO, either statically or from a field.
 
@@ -595,6 +627,7 @@ def register_automation_tools(mcp):
             # Resolve a field reference (actionable_id + actionable_type) before
             # the static-assignee fold, so a caller who gave one is not then
             # asked for the other (mcp#1056).
+            _normalize_field_requirement(act)
             _normalize_actionable(act)
 
             # Fix LLM-guessed assignee payloads → API "assignees" format.
@@ -900,7 +933,7 @@ def register_automation_tools(mcp):
         description="""Create conditional automation (if-then rules).
 
 A conditional SECTION ("C only if amount > 5000") is ONE show rule: a show action
-hides its step at launch until the condition is met; no hide rule is needed.
+hides its step at launch until the condition is met, with no hide rule.
 Automations need a Pro plan or trial.
 
 REQUIRED: 'template_id' + 'automation_data' (`conditions`+`actions`).
@@ -909,15 +942,16 @@ action_type CONSTRAINS action_verb:
   visibility -> show|hide  deadline -> deadline  status -> reopen
   webhook -> emit_webhook  escalation -> raise_escalation
   assignment -> assign|assign_only|unassign|clear_assignees
+  field_requirement -> set_required|set_not_required
 
 Step ops: completed, reopened, approved, rejected, acknowledged, expired, not_assigned
 Field/kickoff ops: contains, not_contains, equals, not_equals, equals_any,
 greater_than, less_than, is_empty, is_not_empty
 
-EVERY condition needs a `statement` key (null for step ops). AND/OR is per-condition
-as `logic`:"and"|"or", never top-level.
+EVERY condition needs a `statement` key (null for step ops) and its own
+`logic`:"and"|"or".
 
-EXAMPLE (ids: 32-char hex, no hyphens) - SHOW a step when a kickoff field = "Yes":
+EXAMPLE (ids: 32-char hex, no hyphens), SHOW a step when a kickoff field = "Yes":
 {"conditions":[{"conditionable_id":"<ko_field_id>","conditionable_type":"kickoff","operation":"equals","statement":"Yes"}],"actions":[{"action_type":"visibility","action_verb":"show","target_step_id":"<step_id>"}]}
 
 Same envelope, other "actions":
@@ -925,12 +959,12 @@ Same envelope, other "actions":
   assign: {..,"action_type":"assignment","action_verb":"assign","assignees":{"users":[12345]}}
   from a field: same, with "actionable_id":"<field_id>","actionable_type":"kickoff"|"field"
   INSTEAD of assignees: whoever was picked there (assignee-picker or email text).
-  escalation: {..,"action_type":"escalation","assignees":{"groups":["<id>"]},"comment_content":"Late"}
 
 Every action needs `target_step_id`. deadline needs ALL of value/unit/option
 (unit minutes|hours|days|weeks|months, option before|from). webhook needs webhook_url+alias_name.
-escalation needs users or groups (no guests) and comment_content.
-Use "actions" (NOT "then_actions"). "alias" (rule name) is filled in if omitted.""",
+escalation needs assignees with users or groups (no guests) and comment_content.
+field_requirement needs target_field_id, a form field of that step, not a kickoff field.
+Use "actions", NOT "then_actions". "alias" (rule name) is optional.""",
         tags=["automation", "rules", "conditional", "write"],
         annotations=ToolAnnotations(
             title="Create automation rule",
@@ -1004,10 +1038,11 @@ Use "actions" (NOT "then_actions") and "alias" (NOT "automated_alias"). conditio
   STEP operations: completed, reopened, approved, rejected, acknowledged, expired, not_assigned
   FIELD/KICKOFF ops: contains, not_contains, equals, not_equals, equals_any, greater_than, less_than, is_empty, is_not_empty
 
-action_type constrains action_verb:
+COMPATIBILITY, action_type constrains action_verb:
   visibility -> show|hide  deadline -> deadline  status -> reopen
   webhook -> emit_webhook  escalation -> raise_escalation
   assignment -> assign|assign_only|unassign|clear_assignees
+  field_requirement -> set_required|set_not_required
 
 CONDITIONS: every entry needs a `statement` key (null for step ops). AND/OR is
 PER CONDITION as `logic`:"and"|"or"; there is no top-level condition_logic.
@@ -1018,13 +1053,11 @@ ACTION-SPECIFIC REQUIRED FIELDS (all actions need `target_step_id`):
   - deadline -> COMPLETE `deadline: {value:int, unit:minutes|hours|days|weeks|months, option:before|from}`
   - emit_webhook -> `webhook_url` AND `alias_name`
   - escalation -> `assignees: {users, groups}` (no guests) AND `comment_content`
+  - field_requirement -> `target_field_id`, a form field of that step
 
 INCOMPATIBLE COMBOS (each is a 422):
-  - an action_verb outside its action_type's list (see matrix above)
   - assignment with neither `assignees` nor `actionable_id`; a partial `deadline`
-  - webhook without `webhook_url` + `alias_name`
   - operation="completed" with conditionable_type="field" (use "equals")
-  - a condition with no `statement` key
 
 To keep a condition or action UNCHANGED, resend it verbatim including its `id`.""",
         tags=["automation", "rules", "update", "write", "configuration"],
@@ -1075,8 +1108,10 @@ To keep a condition or action UNCHANGED, resend it verbatim including its `id`."
         _apply_condition_logic(automation_data)
         if "conditions" in automation_data:
             _normalize_conditions(automation_data["conditions"])
-        if "actions" in automation_data:
-            _normalize_actions(automation_data["actions"])
+        # The SDK takes the list under both keys, and a rule that was read has it under then_actions.
+        for key in ("actions", "then_actions"):
+            if key in automation_data:
+                _normalize_actions(automation_data[key])
 
         api_key, org_id = get_authenticated_credentials()
         with TallyfySDK(api_key=api_key, base_url=TALLYFY_API_BASE_URL) as sdk:

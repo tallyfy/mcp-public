@@ -1076,13 +1076,13 @@ SIZE: {_WHOLE_TEMPLATE_SIZE_NOTE}""",
 
 RETURN: {step_info: {id,title,position,summary}, dependencies: {incoming: [{step_id,step_title,condition_type,automation_id,description}], outgoing: [{step_id,step_title,action_type,automation_id,description}], field_dependencies: [{field_label,expected_value,condition_type,automation_id,description}], conditional_visibility: [{action_type:"show_step"|"hide_step",automation_id,description}], deadline_anchors: [{step_id,step_title,position,deadline:{value,unit,option}}]}, complexity_analysis: {score:0-100, level:"Low"|"Medium"|"High", total_dependencies, incoming_count, outgoing_count, field_dependencies_count, visibility_conditions_count, deadline_anchor_count}, recommendations: [advisory strings], template_id}
 
-BEFORE DELETING: `deadline_anchors` plus incoming/outgoing are the TWO delete blockers. See delete_step.
+BEFORE DELETING: `deadline_anchors`, and the rules in incoming/outgoing/field_dependencies, are the TWO delete blockers. See delete_step.
 
 KEY: `conditional_visibility` gives automation_ids of show/hide rules; read them with `analyze_template_automations` or `get_step_visibility_conditions`.
 
 USE CASES: "What does this step depend on?"→incoming · "What does this step trigger?"→outgoing · "Which fields gate it?"→field_dependencies · "Is visibility conditional?"→conditional_visibility · "Should this step be split?"→complexity_analysis.level
 
-EXAMPLE: get_step_dependencies(template_id="58c03f...", step_id="9bc2...") → {step_info:{title:"Manager approval",position:4}, dependencies:{incoming:[{step_title:"Submit request",condition_type:"task_completed"}], outgoing:[{step_title:"Notify employee",action_type:"send_email"}], field_dependencies:[{field_label:"Amount",expected_value:">1000"}]}, complexity_analysis:{score:35,level:"Medium"}, recommendations:["Consider extracting the amount-gate"]}
+EXAMPLE: get_step_dependencies(template_id="58c03f...", step_id="9bc2...") → {step_info:{title:"Manager approval",position:4}, dependencies:{incoming:[{step_title:"Submit request",condition_type:"completed"}], outgoing:[{step_title:"Notify employee",action_type:"visibility_show"}], field_dependencies:[{field_label:"Amount",condition_type:"greater_than",expected_value:"1000"}]}, complexity_analysis:{score:30,level:"Low"}}
 
 REQUIRED: 'template_id' AND 'step_id' (both 32-char hex). Never call without both.""",
         tags=["templates", "workflow", "analysis", "automation", "read-only"],
@@ -2135,6 +2135,9 @@ Field variables in HTML: read tallyfy://variable-markup.""",
         """
         if not template_data:
             raise Refusal("template_data must include at least one field to update (e.g. title, summary)")
+        if "confirm_option_removal" in template_data:
+            # An argument of its own for the SDK since 4.6.0, so the SDK does not refuse it as an unknown field.
+            raise Refusal("Nothing was sent: 'confirm_option_removal' is not a field of a template.")
         owner = None
         if "owner_id" in template_data:
             owner = str(template_data["owner_id"])
@@ -2433,7 +2436,7 @@ server-side. The request is REJECTED with an error if either of these holds:
 
 So you MUST clear the dependents FIRST to preserve or retarget them. Run
 `get_step_dependencies(template_id, step_id)` and read exactly these keys:
-  - dependencies.incoming and dependencies.outgoing -> automation rules pointing here.
+  - dependencies.incoming, .outgoing and .field_dependencies -> automation rules pointing here.
     Retarget with `update_automation_rule`, or remove with `delete_automation_rule`.
   - dependencies.deadline_anchors -> other steps whose deadline is anchored to this one,
     each carrying step_id, step_title, position and its deadline. Re-anchor each with

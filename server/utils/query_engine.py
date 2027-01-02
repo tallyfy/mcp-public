@@ -44,9 +44,12 @@ when it translates into an engine query with the same rows, in the same order,
 with the same values. Anything else goes to the classic endpoint without a
 warning, because nothing failed.
 
-The lists with no fallback (members, guests, groups, tags and tasks,
-tallyfy/mcp#1929) are in ``utils/query_lists.py``. They page through
-``read_page`` here too.
+``get_my_tasks`` and ``get_user_tasks`` have the same fallback for a page asked
+for by number. The rest of them is in ``utils/query_lists.py``, beside a guest's
+tasks.
+
+The lists with no fallback (members, guests, groups, tags and a guest's tasks,
+tallyfy/mcp#1929) are there too. They page through ``read_page`` here.
 """
 
 import logging
@@ -64,6 +67,7 @@ from tallyfy.models import (
 )
 from tallyfy.query_engine import QUERY_LIST_VALUES_MAX, QUERY_PAGE_SIZE_MAX
 
+from utils.fastmcp_errors import Refusal
 from utils.pagination import shape_page
 from utils.sdk_serializer import serialize_dataclass
 
@@ -72,7 +76,9 @@ logger = logging.getLogger(__name__)
 QueryRow = Union[TemplateQueryRow, RunQueryRow]
 
 #: The SDK method that reads each dataset.
-_QUERY_METHODS = {"checklists": "query_templates", "runs": "query_runs"}
+_QUERY_METHODS = {
+    "checklists": "query_templates", "runs": "query_runs", "tasks": "query_tasks", "users": "query_users",
+}
 
 #: The engine pages with a cursor, not a page number, so page N is reached by
 #: reading the ids of the rows before it first, 100 at a time. Past this many
@@ -140,6 +146,7 @@ def read_page(
     page: int,
     per_page: int,
     after: Optional[str] = None,
+    max_skip: Optional[int] = None,
     **arguments: Any,
 ) -> Tuple[List[Any], Optional[int], Optional[str]]:
     """Page ``page`` of ``per_page`` rows, the row count, and the cursor of the next page.
@@ -157,6 +164,9 @@ def read_page(
     page fit one call together. So at 20 a page, pages 1 to 5 are one call each
     and page 6 is two. The first call asks for ``count: exact``, and the count
     is None when api-v2 did not give an exact one.
+
+    With more than ``max_skip`` rows before the page, that first call is the only one. The
+    page is empty when it is past the end, and otherwise it is refused.
     """
     total: Optional[int] = None
     cursor = after
@@ -180,9 +190,16 @@ def read_page(
             )
         return rows
 
-    skip = 0 if after else (page - 1) * per_page
+    skip = before = 0 if after else (page - 1) * per_page
     while skip + per_page > QUERY_PAGE_SIZE_MAX and skip > 0:
         skip -= len(call([], min(skip, QUERY_PAGE_SIZE_MAX)))
+        if max_skip is not None and before > max_skip:
+            if total is not None and total <= before:
+                return [], total, None
+            raise Refusal(
+                f"Page {page} is too far down to open by its number. Open page {max_skip // per_page + 1} or one "
+                "before it and go on from there with meta.next_cursor as 'cursor', or narrow the list with 'status'."
+            )
         if cursor is None:
             # The rows ran out before this page starts: it is past the end,
             # which the classic endpoint answers with an empty page too.

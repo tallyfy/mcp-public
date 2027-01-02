@@ -565,6 +565,7 @@ class KickoffFieldUpdateData(_CaptureChange):
 
 _ACTION_TYPES = [
     "visibility", "deadline", "status", "assignment", "webhook", "escalation",
+    "field_requirement",
 ]
 _ACTION_VERBS = [
     "show",
@@ -577,6 +578,8 @@ _ACTION_VERBS = [
     "clear_assignees",
     "emit_webhook",
     "raise_escalation",
+    "set_required",
+    "set_not_required",
 ]
 
 
@@ -642,7 +645,8 @@ class AutomationAction(_Payload):
             "visibility takes show or hide; deadline takes deadline; status "
             "takes reopen; assignment takes assign, assign_only, unassign or "
             "clear_assignees; webhook takes emit_webhook; escalation takes "
-            "raise_escalation"
+            "raise_escalation; field_requirement takes set_required or "
+            "set_not_required"
         ),
     )
     target_step_id: str = Field(default=None, description="Every action needs one")
@@ -669,6 +673,13 @@ class AutomationAction(_Payload):
             "escalation needs this: the text of the comment it posts on the "
             "target step's task, labeled escalation, mentioning and emailing "
             "every recipient. At most 30000 characters"
+        ),
+    )
+    target_field_id: str = Field(
+        default=None,
+        description=(
+            "field_requirement needs this: a form field on the target step, never a "
+            "kickoff field. It is required, or not, as long as the conditions hold"
         ),
     )
     id: str = Field(default=None, description="Resend it verbatim to keep a stored action")
@@ -859,8 +870,8 @@ class MappingAutomation(_Payload):
         default=None,
         description=(
             "Each carries action_type, action_verb, target, and whichever of "
-            "deadline, assignees, webhook_url, alias_name and comment_content "
-            "that pair needs. "
+            "deadline, assignees, webhook_url, alias_name, comment_content and "
+            "target_field_id that pair needs. "
             "An assignment can take its people from a form field instead of "
             "assignees: actionable_id (the field's alias) with actionable_type "
             "'kickoff' or 'field'. "

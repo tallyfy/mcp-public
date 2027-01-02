@@ -68,19 +68,6 @@ FIELD_OPERATIONS = frozenset(
     }
 )
 
-# DoableActionValidator::acceptedActionVerbs(), mirrored at automation.py:171-195.
-# There is no `show` action_type and no `assign` action_type: "show step 4" is
-# action_type=visibility, action_verb=show (spec 2.1).
-ACTION_VERBS_BY_TYPE = {
-    "visibility": frozenset({"show", "hide"}),
-    "deadline": frozenset({"deadline"}),
-    "status": frozenset({"reopen"}),
-    "assignment": frozenset({"assign", "assign_only", "clear_assignees", "unassign"}),
-    "webhook": frozenset({"emit_webhook"}),
-    # tallyfy/mcp#1740, the api-v2 side is tallyfy/api-v2#11737.
-    "escalation": frozenset({"raise_escalation"}),
-}
-
 # Deadline::START_RUN, app/Step/Deadline.php:18. Not a step id (spec 2.8).
 DEADLINE_ANCHOR_START_RUN = "start_run"
 
@@ -273,12 +260,14 @@ class ActionDef:
     def acts_outside_the_steps(self) -> bool:
         """True for an action whose effect this engine cannot see.
 
-        A webhook calls out to another system, and an escalation posts a
-        comment that emails people (tallyfy/mcp#1740). Neither changes a
-        step's visibility, assignees, deadline or status, so neither can
-        be judged "changes nothing" from the walk (spec check 2).
+        A webhook calls out to another system, an escalation posts a
+        comment that emails people (tallyfy/mcp#1740), and a field
+        requirement changes whether a form field must be filled
+        (tallyfy/mcp#574). None changes a step's visibility, assignees,
+        deadline or status, so none can be judged "changes nothing" from
+        the walk (spec check 2).
         """
-        return self.is_webhook or self.is_escalation
+        return self.is_webhook or self.is_escalation or self.action_type == "field_requirement"
 
     @property
     def is_webhook(self) -> bool:

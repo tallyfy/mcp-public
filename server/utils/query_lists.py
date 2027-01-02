@@ -2,8 +2,10 @@
 Lists read only through api-v2's table query routes (tallyfy/mcp#1929).
 
 Members, guests, groups, tags and tasks. Nothing here falls back to a GET list,
-unlike the two tools in ``utils/query_engine.py``. An error reaches the calling
-tool's error handler, after the SDK has retried a 5xx.
+unlike the tools in ``utils/query_engine.py``. An error reaches the calling
+tool's error handler, after the SDK has retried a 5xx. A member's own tasks are
+the exception: ``member_tasks`` falls back like the tools there, unless a cursor
+says where to go on.
 
 A query only reads the organization's data. Like any API call it is counted, and
 it updates two last visits, at most once a minute: that of the organization, and
@@ -53,6 +55,7 @@ from tallyfy.models import (
     GuestQueryRow,
     QueryRef,
     TagQueryRow,
+    TallyfyError,
     TallyfyUnexpectedResponseError,
     TaskQueryRow,
     UserQueryRow,
@@ -64,6 +67,8 @@ from utils.fastmcp_errors import Refusal
 from utils.pagination import shape_page
 from utils.query_engine import (
     ENGINE_ID,
+    QueryEngineUnavailable,
+    _query,
     all_of,
     exact_count,
     id_condition,
@@ -138,6 +143,7 @@ def query_listing(
     cursor: Optional[str],
     whose: str = "",
     note: Optional[str] = None,
+    max_skip: Optional[int] = None,
     **arguments: Any,
 ) -> Dict[str, Any]:
     """One page of a listing tool's result: ``data``, ``meta``, ``_truncated`` and the ``note`` given here.
@@ -149,7 +155,7 @@ def query_listing(
     ``page`` and ``page_offset``. It holds the number of rows before it, a mark of the
     list, and api-v2's own cursor. The mark is ours because api-v2 takes one guest's
     cursor for another guest's tasks, and would leave out the first of them. ``whose``
-    is that guest.
+    is that guest. ``max_skip`` is that of ``read_page``.
 
     Rows too long for one answer are cut when the page was asked for by number. After a
     cursor fewer rows are read instead, so api-v2's cursor goes on right behind the last
@@ -166,7 +172,7 @@ def query_listing(
 
     while True:
         rows, total, following = read_page(
-            query, columns=columns, page=number, per_page=size, after=after, sort=sort, **arguments
+            query, columns=columns, page=number, per_page=size, after=after, max_skip=max_skip, sort=sort, **arguments
         )
         result = shape_page(
             serialize_dataclass([row(r) for r in rows]),
@@ -581,6 +587,165 @@ def assignees_by_kind(row: TaskQueryRow) -> Dict[str, List[QueryRef]]:
     return kinds
 
 
+#: The ``status`` codes that are a state of the task and not its stored status.
+_TASK_STATES = frozenset({
+    "active", "active-visible", "overdue", "stalled", "due-soon", "on-time", "has-problem",
+})
+
+
+def task_status_filter(status: str) -> Optional[Filter]:
+    """The engine filter for a checked ``status`` of a task list, None for every task.
+
+    ``status`` is what ``_normalize_task_status_filter`` returned, so each part
+    is a known code and a task matches when it meets any of them.
+    """
+    if status == "all":
+        return None
+
+    def one(code: str) -> Filter:
+        if code in _TASK_STATES:
+            return where("state", "eq", code.replace("-", "_"))
+        if code == "has-improvement":
+            return where("improvements_count", "gt", 0)
+        return where("status", "eq", "completed" if code == "complete" else code)
+
+    return any_of([one(code) for code in status.split(",")])
+
+
+# ---------------------------------------------------------------------------
+# A member's tasks: get_my_tasks and get_user_tasks
+# ---------------------------------------------------------------------------
+
+MY_TASK_COLUMNS = [
+    "title", "status", "status_label", "task_type", "step", "process", "template", "assignees",
+    "position", "milestone", "started_at", "deadline", "created_at", "completed_at", "created_by",
+    "is_oneoff_task", "has_problem", "top_secret", "allow_guest_owners",
+]
+USER_TASK_COLUMNS = [*MY_TASK_COLUMNS, "folder", "tags"]
+
+#: How many tasks may come before a page asked for by number. That is page 101, after 20 calls
+#: of ids. The last page of 100,000 tasks would take a thousand.
+MEMBER_TASKS_MAX_SKIP_ROWS = 2000
+
+#: The ``sort_by`` words with the same order in the engine as in the GET list. None is
+#: get_my_tasks, whose list is in the order of the id. A word that is not here stays on the
+#: GET list, for one because that puts tasks with no value in the column first ("-deadline",
+#: "completed_newest"), and the engine puts them last.
+_MEMBER_TASK_SORTS = {
+    None: [("id", "asc")],
+    "newest": [("created_at", "desc"), ("position", "asc")],
+    "deadline": [("deadline", "asc"), ("position", "asc")],
+    "delayed": [("deadline", "asc"), ("position", "asc")],
+    "started_at": [("started_at", "asc")],
+    "status": [("status", "asc")],
+}
+
+
+def member_tasks(
+    sdk: Any,
+    org_id: str,
+    *,
+    member: str,
+    columns: List[str],
+    status: str,
+    sort_by: Optional[str],
+    page: Optional[int],
+    page_offset: Optional[int],
+    cursor: Optional[str],
+) -> Optional[Callable[[], Dict[str, Any]]]:
+    """One page of the tasks a member must do, to be read by ``engine_or_classic``.
+
+    None when only the GET list has the sort. ``member`` is ``me`` or ``user:<id>``.
+    ``involves`` also finds the tasks a group brought the member, which ``assignees`` does not.
+
+    A page asked for by number falls back when the engine cannot answer, and when it cannot
+    count the tasks exactly, which the first call shows. After a ``cursor`` nothing does, because
+    the GET list cannot go on from one and may hold other tasks.
+    """
+    sort = _MEMBER_TASK_SORTS.get(sort_by)
+    if sort is None:
+        if cursor:
+            raise cursor_refused()
+        return None
+    asked = task_status_filter(status)
+    return partial(
+        query_listing,
+        partial(sdk.query_tasks, org_id) if cursor else partial(_query, sdk, org_id, "tasks"),
+        columns=columns,
+        row=member_task_row,
+        sort=[{"column": column, "dir": direction} for column, direction in sort],
+        filter_=all_of([where("involves", "eq", member), *([asked] if asked else [])]),
+        page=page, page_offset=page_offset, cursor=cursor, max_skip=MEMBER_TASKS_MAX_SKIP_ROWS,
+    )
+
+
+def is_member(sdk: Any, org_id: str, user_id: int) -> bool:
+    """Whether the organization has this member now, disabled ones included.
+
+    Somebody who left can still be named on tasks, and the engine lists those. When the lookup
+    cannot answer, this raises what ``engine_or_classic`` falls back on. A 403 counts too: an
+    app that a person let read tasks and not members may read the GET list.
+    """
+    try:
+        found = _query(sdk, org_id, "users", columns=[], page_size=1, filter_=id_condition("id", [str(user_id)]))
+    except TallyfyError as exc:
+        if exc.status_code == 403:
+            raise QueryEngineUnavailable("POST users/query answered 403") from exc
+        raise
+    return bool(found.data)
+
+
+def member_task_row(row: TaskQueryRow) -> Row:
+    """One task as get_my_tasks and get_user_tasks return it: the keys and value types of
+    the GET list, for what the engine has.
+
+    ``process_name`` is new. ``alias`` is the step's alias and ``stage_id`` the milestone.
+    ``checklist_id`` is the template a one-off task is linked to. ``folders`` and ``tags`` are in
+    get_user_tasks only. ``tags`` holds the tags of the task's process too, as Tallyfy's own
+    tag filter does.
+
+    Left out, because the engine does not return them, and in get_task still: increment_id,
+    original_title, step_id, linked_step_id, is_approved, last_updated, completer_id,
+    completer_guest, completion_progress, max_assignable, prevent_guest_comment,
+    is_soft_start_date, webhook, send_chromeless, role_changes_every_time,
+    tasks_within_process, and ``position`` and ``stage_id`` of a task in no process.
+
+    Left out, and not in get_task either: is_completable, everyone_must_complete,
+    can_complete_only_assignees, has_deadline_dependent_child_tasks, threads_count and
+    member_watchers. ``owners`` has no taskUrls, the links that sign a guest in.
+    """
+    assignees = assignees_by_kind(row)
+    return {
+        "id": row.id,
+        "title": row.title,
+        "allow_guest_owners": row.allow_guest_owners,
+        "run_id": row.process.id if row.process is not None else None,
+        "process_name": row.process.label if row.process is not None else None,
+        "checklist_id": row.template.id if row.is_oneoff_task and row.template is not None else None,
+        "alias": row.step,
+        "owners": {
+            "users": [member_id(u.id) for u in assignees["users"]],
+            "guests": [g.label for g in assignees["guests"]],
+            "groups": [g.id for g in assignees["groups"]],
+        },
+        "status": row.status,
+        "status_label": row.status_label,
+        "task_type": row.task_type,
+        "position": row.position,
+        "started_at": row.started_at,
+        "deadline": row.deadline,
+        "created_at": row.created_at,
+        "completed_at": row.completed_at,
+        "starter_id": ref_member_id(row.created_by),
+        "is_oneoff_task": row.is_oneoff_task,
+        "stage_id": ref_member_id(row.milestone),
+        "problem": row.has_problem,
+        "top_secret": row.top_secret,
+        "folders": [{"folder_id": f.id, "folder_name": f.label} for f in row.folder or []],
+        "tags": [{"tag_id": t.id, "title": t.label} for t in row.tags or []],
+    }
+
+
 # ---------------------------------------------------------------------------
 # A guest's tasks: get_guest_tasks
 # ---------------------------------------------------------------------------
@@ -605,11 +770,6 @@ _GUEST_TASK_SORT_COLUMNS = {
 }
 _NEWEST_FIRST = frozenset({"newest", "completed_newest"})
 
-#: The ``status`` codes that are a state of the task and not its stored status.
-_GUEST_TASK_STATES = frozenset({
-    "active", "active-visible", "overdue", "due-soon", "on-time", "has-problem",
-})
-
 
 def guest_task_sort(sort_by: Optional[str]) -> List[Dict[str, str]]:
     """The engine sort for a ``sort_by`` of get_guest_tasks. A leading "-" is descending."""
@@ -623,26 +783,6 @@ def guest_task_sort(sort_by: Optional[str]) -> List[Dict[str, str]]:
         {"column": _GUEST_TASK_SORT_COLUMNS[name], "dir": "desc" if descending else "asc"},
         *([] if name == "position" else [{"column": "position", "dir": "asc"}]),
     ]
-
-
-def guest_tasks_filter(status: str) -> Optional[Filter]:
-    """The engine filter for a checked ``status`` of get_guest_tasks, None for every task.
-
-    ``status`` is what ``_normalize_task_status_filter`` returned, so each part
-    is a known code and a task matches when it meets any of them. ``stalled``
-    has no filter here: the tool answers it from the GET list.
-    """
-    if status == "all":
-        return None
-
-    def one(code: str) -> Filter:
-        if code in _GUEST_TASK_STATES:
-            return where("state", "eq", code.replace("-", "_"))
-        if code == "has-improvement":
-            return where("improvements_count", "gt", 0)
-        return where("status", "eq", "completed" if code == "complete" else code)
-
-    return any_of([one(code) for code in status.split(",")])
 
 
 def tasks_of_guest(guest: int, also: Optional[Filter]) -> Filter:

@@ -226,8 +226,8 @@ def classify_upstream_status(status: Any) -> str:
 # fails). A plain `from tallyfy import TallyfyPayloadError` would then have
 # failed at import time and taken the server down. With the class absent the
 # tuple is empty, `isinstance(x, ())` is False, and this whole path is inert.
-# The pin is `tallyfy==4.0.0` now (tallyfy/mcp#1545), which has the class, so
-# the path is live; the import stays defensive for an older SDK.
+# The pin has had the class since `tallyfy==4.0.0` (tallyfy/mcp#1545), so the
+# path is live; the import stays defensive for an older SDK.
 try:  # pragma: no cover - exercised by whichever SDK version is installed
     from tallyfy import TallyfyPayloadError as _TallyfyPayloadError
 except ImportError:  # SDK older than the payload-error family (<= 1.3.12)
@@ -291,9 +291,9 @@ def is_preflight_payload_error(error: BaseException) -> bool:
 # api-v2 applied it: a retry could do it twice (`side_effect_possible` is True
 # on the created-but-unread and probe-accepted errors).
 #
-# The imports are defensive like `TallyfyPayloadError`'s. The pin is
-# `tallyfy==4.0.0`, which has all five, so every path below is live; on an SDK
-# older than 4.0 each tuple would be empty and nothing would change.
+# The imports are defensive like `TallyfyPayloadError`'s. The pin has had all
+# five since `tallyfy==4.0.0`, so every path below is live; on an SDK older than
+# 4.0 each tuple would be empty and nothing would change.
 try:  # pragma: no cover - exercised by whichever SDK version is installed
     from tallyfy import TallyfyNotFoundError as _TallyfyNotFoundError
 except ImportError:  # SDK older than 4.0
@@ -1025,10 +1025,11 @@ def _in_place_of_the_text(error: BaseException) -> Optional[str]:
     Such a text goes to our own log only: Sentry gets it neither from here nor from the chat host.
     """
     if isinstance(error.__cause__, OSError):
-        # No answer came (every error of requests is an OSError). The SDK writes the whole address of
-        # the call, which can hold the words of a search or the mail address of a guest. The chat host
-        # reads the rest to know a lost connection.
-        return re.sub(r"(?:https?:/)?/\S+", "(address left out)", str(error))
+        # No answer came (every error of requests is an OSError). For a file, and for every call of an
+        # SDK older than 4.6.0, the text holds the whole address of the call, which can hold the words
+        # of a search or the mail address of a guest. A route, such as organizations/{id}/runs, is no
+        # address and stays. The chat host reads the rest to know a lost connection.
+        return re.sub(r"(?:https?:/|(?<![\w}]))/\S+", "(address left out)", str(error))
     tripped = re.match(r"Failed to [^(:]+", str(error))
     if tripped and error.__context__:
         # The SDK tripped over an answer, and writes what it was called with.
@@ -1043,7 +1044,7 @@ def _in_place_of_the_text(error: BaseException) -> Optional[str]:
         what = "a web page or plain text in place of data" if answer.strip() else "an empty answer"
         return f"Tallyfy sent {what} ({responses.get(error.status_code, error.status_code)})"
     if isinstance(error, TallyfyIndeterminateError) and error.status_code and not is_unreadable_answer(error):
-        # The SDK adds the address of the call, and advice that _unreadable_answer_hint gives already.
+        # The SDK adds the route of the call, and advice that _unreadable_answer_hint gives already.
         return f"API request failed with status {error.status_code}"
     return None
 

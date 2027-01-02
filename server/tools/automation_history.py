@@ -1695,8 +1695,12 @@ def _open_tasks_in_order(processes: List[dict]) -> List[Tuple[dict, dict]]:
     """Every open task for the step, as ``(process, task)``, in a fixed order.
 
     Sorted by process name, then process id and task id, so two calls list the
-    tasks in the same order and an offset taken from one page starts the next
-    page where it left off. api-v2's own order is not relied on.
+    tasks in the same order. api-v2's own order is not relied on. An offset taken
+    from one page starts the next page where it left off as long as nothing
+    changed in between. A task finished or started ahead of that offset moves the
+    tasks behind it, so one may be missing or listed twice. ``summary.open_tasks``
+    then differs from the page before, unless as many were started as finished
+    (tallyfy/mcp#1523).
     """
     pairs = [
         (process, task)
@@ -1796,7 +1800,11 @@ def build_open_tasks_answer(template: Dict[str, Any], step_id: str, processes: L
     ``rule_checks`` holds what was found for each process on the page, or, under
     ``not_checked``, why nothing was.
 
-    The counts in ``summary`` cover every process read. ``open_tasks`` holds at
+    The counts in ``summary`` cover every process read, except
+    ``open_tasks_returned`` and the two of old rules,
+    ``open_tasks_an_old_rule_may_reassign`` and
+    ``open_tasks_not_checked_for_old_rules``: these cover only the tasks this
+    call returns, since only their processes are checked. ``open_tasks`` holds at
     most ``OPEN_TASKS_PAGE_SIZE`` tasks, fewer when they do not fit the 25,000
     byte result cap; ``summary.next_offset`` and a line in ``limits`` say where
     the next call starts (tallyfy/mcp#1520). Before that the list was cut to fit

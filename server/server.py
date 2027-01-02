@@ -392,7 +392,7 @@ app.routes.insert(0, Route("/api/tool-names", tool_display_names, methods=["GET"
 # recorded decision (#1240): see server/CLAUDE.md "Modern request headers".
 # The import below is deliberately late, because this middleware is installed
 # after the app and its routes exist.
-from routes.landing import _render_landing_for_host  # noqa: E402
+from routes.landing import ROBOTS_TXT, _render_landing_for_host  # noqa: E402
 
 
 class RootLandingMiddleware:
@@ -412,10 +412,8 @@ class RootLandingMiddleware:
         await self.app(scope, receive, send)
 
 
-# Serve robots.txt to discourage crawlers
 async def robots_txt(request):
-    """Serve robots.txt that disallows all crawling."""
-    return PlainTextResponse("User-agent: *\nDisallow: /\n", media_type="text/plain")
+    return PlainTextResponse(ROBOTS_TXT, media_type="text/plain")
 
 app.routes.append(Route("/robots.txt", robots_txt, methods=["GET", "HEAD"]))
 
